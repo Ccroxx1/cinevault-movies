@@ -23,6 +23,8 @@ import {
 import { EztvTorrent, TvShowInfo } from '../types';
 import {
   fetchEztvTorrents,
+  fetchAllEztvTorrentsForShow,
+  parseSeasonFromEztv,
   searchTvShows,
   formatEztvBytes,
   formatEztvDate,
@@ -538,8 +540,8 @@ export const EztvView: React.FC<EztvViewProps> = ({
   const [torrents, setTorrents] = useState<EztvTorrent[]>(() => initialCache?.torrents || []);
   const [totalTorrentsCount, setTotalTorrentsCount] = useState<number>(() => initialCache?.torrents_count ?? (initialCache?.torrents?.length || 0));
   const [currentPage, setCurrentPage] = useState<number>(1);
-  const totalPages = Math.max(1, Math.ceil(totalTorrentsCount / EZTV_PAGE_SIZE));
   const [isLoading, setIsLoading] = useState<boolean>(() => !initialCache || initialCache.torrents.length === 0);
+  const [isLoadingMoreShow, setIsLoadingMoreShow] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [serverMessage, setServerMessage] = useState<string | null>(null);
 
@@ -548,6 +550,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
   const [sortBy, setSortBy] = useState<'date' | 'seeds' | 'size'>('date');
   const [viewMode, setViewMode] = useState<'grid' | 'feed'>('grid');
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+  const activeSearchReqRef = useRef<number>(0);
 
   // Sync props changes (e.g. from Header or URL updates)
   useEffect(() => {
@@ -619,19 +622,24 @@ export const EztvView: React.FC<EztvViewProps> = ({
     };
   }, [isSuggestionsOpen]);
 
-  // Fetch all EZTV releases; the server handles genre filtering and pagination (50 displays per page).
+  const isSpecificShowQuery = Boolean(activeImdbId || activeQuery);
+
+  // Fetch all EZTV releases; when searching a specific show, load all pages so every season is accessible
   const loadTorrents = async (
     page: number,
     imdbId?: string | null,
     search?: string | null,
     genreFilter?: string
   ) => {
+    const reqId = ++activeSearchReqRef.current;
+    const isShowMode = Boolean(imdbId || search);
+
     const cached = getCachedEztvTorrents({
-      page,
-      limit: EZTV_PAGE_SIZE,
+      page: isShowMode ? 1 : page,
+      limit: isShowMode ? 100 : EZTV_PAGE_SIZE,
       imdb_id: imdbId || undefined,
       search: search || undefined,
-      genre: genreFilter || 'All'
+      genre: isShowMode ? 'All' : (genreFilter || 'All')
     });
 
     if (cached && Array.isArray(cached.torrents) && cached.torrents.length > 0) {
@@ -644,51 +652,79 @@ export const EztvView: React.FC<EztvViewProps> = ({
       setIsLoading(true);
     }
 
+    setIsLoadingMoreShow(false);
     setError(null);
     setServerMessage(null);
 
     try {
-      const res = await fetchEztvTorrents({
-        page,
-        limit: EZTV_PAGE_SIZE,
-        imdb_id: imdbId || undefined,
-        search: search || undefined,
-        genre: genreFilter || 'All'
-      });
+      if (isShowMode) {
+        const res = await fetchAllEztvTorrentsForShow({
+          imdb_id: imdbId || undefined,
+          search: search || undefined,
+          maxPages: 25,
+          concurrency: 4,
+          shouldAbort: () => activeSearchReqRef.current !== reqId,
+          onProgress: ({ torrents: progressTorrents, totalCount, isComplete, resolvedTitle, showMeta: progMeta }) => {
+            if (activeSearchReqRef.current !== reqId) return;
+            setTorrents(progressTorrents);
+            setTotalTorrentsCount(totalCount);
+            if (progMeta) setShowMeta(progMeta);
+            if (resolvedTitle) setActiveShowName(resolvedTitle);
+            setIsLoading(false);
+            setIsLoadingMoreShow(!isComplete);
+          }
+        });
 
-      const resultCount = res.torrents_count ?? res.torrents?.length ?? 0;
-      const resultPageCount = Math.max(1, Math.ceil(resultCount / (res.limit || EZTV_PAGE_SIZE)));
-      setTotalTorrentsCount(resultCount);
-      if (page > resultPageCount) {
-        setCurrentPage(resultPageCount);
-        return;
-      }
+        if (activeSearchReqRef.current !== reqId) return;
+        setTorrents(res.torrents || []);
+        setTotalTorrentsCount(res.torrents_count ?? res.torrents?.length ?? 0);
+        if (res.show_meta) setShowMeta(res.show_meta);
+        if (res.resolved_title) setActiveShowName(res.resolved_title);
+        if (res.message) setServerMessage(res.message);
+        setIsLoadingMoreShow(false);
+      } else {
+        const res = await fetchEztvTorrents({
+          page,
+          limit: EZTV_PAGE_SIZE,
+          genre: genreFilter || 'All'
+        });
 
-      setTorrents(res.torrents || []);
-      if (res.show_meta) {
-        setShowMeta(res.show_meta);
-      } else if (!imdbId && !search) {
+        if (activeSearchReqRef.current !== reqId) return;
+
+        const resultCount = res.torrents_count ?? res.torrents?.length ?? 0;
+        const resultPageCount = Math.max(1, Math.ceil(resultCount / (res.limit || EZTV_PAGE_SIZE)));
+        setTotalTorrentsCount(resultCount);
+        if (page > resultPageCount) {
+          setCurrentPage(resultPageCount);
+          return;
+        }
+
+        setTorrents(res.torrents || []);
         setShowMeta(null);
-      }
-
-      if (res.resolved_title) {
-        setActiveShowName(res.resolved_title);
-      }
-      if (res.message) {
-        setServerMessage(res.message);
+        if (res.message) {
+          setServerMessage(res.message);
+        }
       }
     } catch (err: any) {
+      if (activeSearchReqRef.current !== reqId) return;
       setError(err.message || 'Unable to fetch TV torrents from EZTV');
       setTorrents([]);
     } finally {
-      setIsLoading(false);
+      if (activeSearchReqRef.current === reqId) {
+        setIsLoading(false);
+        setIsLoadingMoreShow(false);
+      }
     }
   };
 
-  // Trigger search on parameter change
+  // Trigger fetch when query/show/genre changes, or when page changes in browse mode
   useEffect(() => {
-    loadTorrents(currentPage, activeImdbId, activeQuery, selectedGenre);
-  }, [currentPage, activeImdbId, activeQuery, selectedGenre]);
+    if (isSpecificShowQuery) {
+      loadTorrents(1, activeImdbId, activeQuery, 'All');
+    } else {
+      loadTorrents(currentPage, null, null, selectedGenre);
+    }
+  }, [isSpecificShowQuery ? 1 : currentPage, activeImdbId, activeQuery, isSpecificShowQuery ? 'All' : selectedGenre]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -710,6 +746,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
       setActiveShowName(query);
     }
     setSelectedSeason('All');
+    setSelectedQuality('All');
     setCurrentPage(1);
   };
 
@@ -721,6 +758,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
     setActiveImdbId(show.imdb_code);
     setActiveQuery('');
     setSelectedSeason('All');
+    setSelectedQuality('All');
     setCurrentPage(1);
   };
 
@@ -731,6 +769,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
     setActiveQuery('');
     setActiveShowName(show.name);
     setSelectedSeason('All');
+    setSelectedQuality('All');
     setCurrentPage(1);
   };
 
@@ -742,7 +781,8 @@ export const EztvView: React.FC<EztvViewProps> = ({
     setActiveShowName(null);
     setShowMeta(null);
     setSelectedSeason('All');
-    setSelectedGenre('Action');
+    setSelectedQuality('All');
+    setSelectedGenre('All');
     setCurrentPage(1);
   };
 
@@ -787,13 +827,13 @@ export const EztvView: React.FC<EztvViewProps> = ({
     onShowToast(`Launching BitTorrent client for "${torrent.title}"...`, 'info');
   };
 
-  // Extract unique seasons from current results
+  // Extract unique seasons from current results using reliable title + season field parsing
   const availableSeasons = useMemo(() => {
     const seasons = new Set<string>();
     torrents.forEach((t) => {
-      const s = String(t.season || '').trim();
-      if (s && s !== '0') {
-        seasons.add(s);
+      const sNum = parseSeasonFromEztv(t);
+      if (sNum && sNum > 0) {
+        seasons.add(String(sNum));
       }
     });
     return Array.from(seasons).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
@@ -803,8 +843,8 @@ export const EztvView: React.FC<EztvViewProps> = ({
   const filteredTorrents = useMemo(() => {
     return torrents
       .filter((t) => {
-        // Genre filter (Active when browsing latest releases or when specific genre is selected)
-        if (selectedGenre !== 'All') {
+        // Genre filter applies only when browsing general feed (not when searching a specific show)
+        if (!isSpecificShowQuery && selectedGenre !== 'All') {
           const target = selectedGenre.toLowerCase();
           const genres = (t.genres || []).map((g) => g.toLowerCase());
           if (!genres.includes(target)) return false;
@@ -812,8 +852,8 @@ export const EztvView: React.FC<EztvViewProps> = ({
 
         // Season filter
         if (selectedSeason !== 'All') {
-          const s = String(t.season || '').trim();
-          if (s !== selectedSeason) return false;
+          const sNum = parseSeasonFromEztv(t);
+          if (String(sNum || '') !== selectedSeason) return false;
         }
 
         // Quality filter
@@ -840,7 +880,24 @@ export const EztvView: React.FC<EztvViewProps> = ({
         // Default: date released descending
         return (b.date_released_unix || 0) - (a.date_released_unix || 0);
       });
-  }, [torrents, selectedSeason, selectedQuality, selectedGenre, sortBy, activeImdbId, activeQuery]);
+  }, [torrents, selectedSeason, selectedQuality, selectedGenre, sortBy, isSpecificShowQuery]);
+
+  const totalPages = isSpecificShowQuery
+    ? Math.max(1, Math.ceil(filteredTorrents.length / EZTV_PAGE_SIZE))
+    : Math.max(1, Math.ceil(totalTorrentsCount / EZTV_PAGE_SIZE));
+
+  const displayedTorrents = useMemo(() => {
+    if (!isSpecificShowQuery) return filteredTorrents;
+    const safePage = Math.min(currentPage, totalPages);
+    const start = (safePage - 1) * EZTV_PAGE_SIZE;
+    return filteredTorrents.slice(start, start + EZTV_PAGE_SIZE);
+  }, [filteredTorrents, isSpecificShowQuery, currentPage, totalPages]);
+
+  useEffect(() => {
+    if (isSpecificShowQuery) {
+      setCurrentPage(1);
+    }
+  }, [selectedSeason, selectedQuality, sortBy, isSpecificShowQuery]);
 
   return (
     <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 space-y-6 sm:space-y-8 animate-in fade-in duration-200">
@@ -1120,7 +1177,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
                   All ({torrents.length})
                 </button>
                 {availableSeasons.map((s) => {
-                  const seasonCount = torrents.filter((t) => String(t.season) === s).length;
+                  const seasonCount = torrents.filter((t) => String(parseSeasonFromEztv(t) || '') === s).length;
                   const isActive = selectedSeason === s;
                   return (
                     <button
@@ -1135,6 +1192,12 @@ export const EztvView: React.FC<EztvViewProps> = ({
                     </button>
                   );
                 })}
+                {isLoadingMoreShow && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md cv-badge-info border text-[11px] font-semibold">
+                    <RefreshCw size={11} className="animate-spin" />
+                    <span>Loading all seasons ({torrents.length}{totalTorrentsCount > torrents.length ? ` / ${totalTorrentsCount}` : ''})...</span>
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -1315,11 +1378,11 @@ export const EztvView: React.FC<EztvViewProps> = ({
       {/* Loading Skeleton Grid */}
       {isLoading && <EztvReleasesSkeleton />}
 
-      {/* Torrents Release List vs Releases Grid (both displaying 50 releases) */}
-      {!isLoading && !error && filteredTorrents.length > 0 && (
+      {/* Torrents Release List vs Releases Grid (both displaying 50 releases per page) */}
+      {!isLoading && !error && displayedTorrents.length > 0 && (
         viewMode === 'grid' ? (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5 sm:gap-4">
-            {filteredTorrents.map((torrent, idx) => (
+            {displayedTorrents.map((torrent, idx) => (
               <ReleaseGridCard
                 key={torrent.id || torrent.hash || idx}
                 torrent={torrent}
@@ -1334,7 +1397,7 @@ export const EztvView: React.FC<EztvViewProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {filteredTorrents.map((torrent) => (
+            {displayedTorrents.map((torrent) => (
               <EztvReleaseRow
                 key={torrent.id || torrent.hash}
                 torrent={torrent}

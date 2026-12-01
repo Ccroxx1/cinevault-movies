@@ -39,6 +39,7 @@ import { TvShowDetails, TvShowInfo, EztvTorrent, EztvApiResponse, Movie } from '
 import {
   fetchTvShowDetails,
   fetchEztvTorrents,
+  fetchAllEztvTorrentsForShow,
   formatEztvBytes,
   formatEztvDate,
   parseQualityFromEztv,
@@ -503,6 +504,9 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
     return !initialShow?.name && !cleanInitialTitle;
   });
   const [isLoadingTorrents, setIsLoadingTorrents] = useState<boolean>(!initialTorrent);
+  const [isLoadingMoreTorrents, setIsLoadingMoreTorrents] = useState<boolean>(false);
+  const [expectedTotalTorrents, setExpectedTotalTorrents] = useState<number>(0);
+  const [visibleReleaseCount, setVisibleReleaseCount] = useState<number>(100);
   const [error, setError] = useState<string | null>(null);
 
   // Tab state
@@ -523,6 +527,18 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
 
   // Selected episode filter for episode guide tab
   const [guideSeason, setGuideSeason] = useState<number>(1);
+
+  useEffect(() => {
+    setVisibleReleaseCount(100);
+  }, [selectedSeason, selectedQuality, releaseSearch, sortBy, effectiveImdb, seriesId]);
+
+  useEffect(() => {
+    setSelectedSeason('All');
+    setSelectedQuality('All');
+    setReleaseSearch('');
+    setShowAllGuideSeasons(false);
+    setGuideSeason(1);
+  }, [effectiveImdb, seriesId]);
 
   // Persistent episode watch tracking
   const storageKey = useMemo(() => {
@@ -649,15 +665,23 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
     onShowToast(`Copied ${uniqueMagnets.length} magnet links for Season ${seasonNum} to clipboard!`, 'success');
   };
 
-  // Concurrently load TV show details and torrent releases in parallel for ultra-fast loading
+  // Concurrently load TV show details and all pages of torrent releases in parallel
   useEffect(() => {
     let isMounted = true;
+
+    const mergeWithInitialTorrent = (list: EztvTorrent[]): EztvTorrent[] => {
+      if (!initialTorrent) return list;
+      if (list.some((t) => t.hash === initialTorrent.hash)) return list;
+      return [initialTorrent, ...list];
+    };
 
     const loadData = async () => {
       if (!show?.episodes || show.episodes.length === 0) {
         setIsLoadingDetails((prev) => (prev ? prev : true));
       }
       setIsLoadingTorrents((prev) => (prev ? prev : true));
+      setIsLoadingMoreTorrents(false);
+      setExpectedTotalTorrents(0);
       setError(null);
 
       // 1. Fetch TV show metadata
@@ -688,18 +712,49 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         }
       })();
 
-      // 2. Concurrently fetch EZTV releases for the show
+      // 2. Concurrently fetch ALL pages of EZTV releases for the show
+      let loadedAnyFromPrimary = false;
       const releasesPromise = (async () => {
         try {
-          const imdbToUse = effectiveImdb || initialTorrent?.imdb_id;
-          let res: EztvApiResponse | null = null;
+          const imdbToUse = effectiveImdb || (initialTorrent?.imdb_id && initialTorrent.imdb_id !== '0' ? initialTorrent.imdb_id : undefined);
+          if (!imdbToUse && !cleanInitialTitle) return null;
 
-          if (imdbToUse && imdbToUse !== '0') {
-            res = await fetchEztvTorrents({ imdb_id: imdbToUse, limit: 100 });
-          }
+          const res = await fetchAllEztvTorrentsForShow({
+            imdb_id: imdbToUse,
+            search: !imdbToUse ? cleanInitialTitle : undefined,
+            maxPages: 30,
+            concurrency: 4,
+            shouldAbort: () => !isMounted,
+            onProgress: ({ torrents: progressTorrents, totalCount, isComplete }) => {
+              if (!isMounted) return;
+              if (progressTorrents.length > 0) {
+                loadedAnyFromPrimary = true;
+                setTorrents(mergeWithInitialTorrent(progressTorrents));
+              }
+              setExpectedTotalTorrents(totalCount);
+              setIsLoadingTorrents(false);
+              setIsLoadingMoreTorrents(!isComplete);
+            }
+          });
 
-          if ((!res || !res.torrents || res.torrents.length === 0) && cleanInitialTitle) {
-            res = await fetchEztvTorrents({ search: cleanInitialTitle, limit: 100 });
+          if ((!res || !res.torrents || res.torrents.length === 0) && imdbToUse && cleanInitialTitle) {
+            const fallbackRes = await fetchAllEztvTorrentsForShow({
+              search: cleanInitialTitle,
+              maxPages: 30,
+              concurrency: 4,
+              shouldAbort: () => !isMounted,
+              onProgress: ({ torrents: progressTorrents, totalCount, isComplete }) => {
+                if (!isMounted) return;
+                if (progressTorrents.length > 0) {
+                  loadedAnyFromPrimary = true;
+                  setTorrents(mergeWithInitialTorrent(progressTorrents));
+                }
+                setExpectedTotalTorrents(totalCount);
+                setIsLoadingTorrents(false);
+                setIsLoadingMoreTorrents(!isComplete);
+              }
+            });
+            return fallbackRes;
           }
 
           return res;
@@ -726,16 +781,41 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
         }
       }
 
-      if (releasesResult && releasesResult.torrents && releasesResult.torrents.length > 0) {
-        const allTorrents = [...releasesResult.torrents];
-        if (initialTorrent && !allTorrents.some((t) => t.hash === initialTorrent.hash)) {
-          allTorrents.unshift(initialTorrent);
+      // If no initial IMDb ID was known, retry using the resolved IMDb ID from TVmaze details
+      if (!loadedAnyFromPrimary && detailsResult?.imdb_code) {
+        try {
+          const resolvedRes = await fetchAllEztvTorrentsForShow({
+            imdb_id: detailsResult.imdb_code,
+            maxPages: 30,
+            concurrency: 4,
+            shouldAbort: () => !isMounted,
+            onProgress: ({ torrents: progressTorrents, totalCount, isComplete }) => {
+              if (!isMounted) return;
+              if (progressTorrents.length > 0) {
+                loadedAnyFromPrimary = true;
+                setTorrents(mergeWithInitialTorrent(progressTorrents));
+              }
+              setExpectedTotalTorrents(totalCount);
+              setIsLoadingTorrents(false);
+              setIsLoadingMoreTorrents(!isComplete);
+            }
+          });
+          if (isMounted && resolvedRes?.torrents?.length) {
+            setTorrents(mergeWithInitialTorrent(resolvedRes.torrents));
+          }
+        } catch {
+          // ignore
         }
-        setTorrents(allTorrents);
-      } else if (initialTorrent) {
+      } else if (releasesResult && releasesResult.torrents && releasesResult.torrents.length > 0) {
+        setTorrents(mergeWithInitialTorrent(releasesResult.torrents));
+      } else if (!loadedAnyFromPrimary && initialTorrent) {
         setTorrents([initialTorrent]);
       }
-      setIsLoadingTorrents(false);
+
+      if (isMounted) {
+        setIsLoadingTorrents(false);
+        setIsLoadingMoreTorrents(false);
+      }
     };
 
     loadData();
@@ -1823,6 +1903,16 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                     <strong className="cv-text font-bold">{torrents.length}</strong> releases
                   </span>
 
+                  {isLoadingMoreTorrents && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full cv-badge-info border text-[11px] font-semibold">
+                      <RefreshCw size={11} className="animate-spin" />
+                      <span>
+                        Loading all seasons ({torrents.length}
+                        {expectedTotalTorrents > torrents.length ? ` / ${expectedTotalTorrents}` : ''}...)
+                      </span>
+                    </span>
+                  )}
+
                   {/* Active Filter Chips */}
                   {selectedSeason !== 'All' && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md cv-nav-soft-active text-[11px] font-bold">
@@ -2046,7 +2136,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                 ) : (
                   /* Flat List View */
                   <div className="space-y-3">
-                    {filteredTorrents.map((torrent) => {
+                    {filteredTorrents.slice(0, visibleReleaseCount).map((torrent) => {
                       const q = parseQualityFromEztv(torrent.title, torrent.filename);
                       const meta = parseReleaseMeta(torrent);
                       const epTag = meta.epTag;
@@ -2161,6 +2251,25 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                         </div>
                       );
                     })}
+
+                    {filteredTorrents.length > visibleReleaseCount && (
+                      <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setVisibleReleaseCount((c) => c + 100)}
+                          className="px-5 py-2.5 rounded-xl cv-btn-primary text-xs font-bold shadow-md transition-all cursor-pointer"
+                        >
+                          Show More Releases ({Math.min(100, filteredTorrents.length - visibleReleaseCount)} more of {filteredTorrents.length - visibleReleaseCount} remaining)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVisibleReleaseCount(filteredTorrents.length)}
+                          className="px-4 py-2.5 rounded-xl cv-btn-secondary text-xs font-semibold transition-all cursor-pointer"
+                        >
+                          Show All ({filteredTorrents.length})
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )
               ) : (

@@ -280,6 +280,181 @@ export async function fetchEztvTorrents(params: EztvFetchParams = {}): Promise<E
 }
 
 /**
+ * Extract season number reliably from an EZTV torrent object or release title
+ */
+export function parseSeasonFromEztv(torrent: Pick<EztvTorrent, 'season' | 'title' | 'filename'>): number | null {
+  const text = `${torrent.title || ''} ${torrent.filename || ''}`;
+  const seMatch = text.match(/\bS(\d{1,2})E\d{1,3}\b/i) || text.match(/\b(\d{1,2})x\d{1,3}\b/i);
+  if (seMatch) {
+    const n = parseInt(seMatch[1], 10);
+    if (!isNaN(n) && n > 0) return n;
+  }
+
+  const rawSeason = parseInt(String(torrent.season || '0'), 10);
+  if (!isNaN(rawSeason) && rawSeason > 0) return rawSeason;
+
+  const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeason[\s._]*(\d{1,2})\b/i);
+  if (sOnly) {
+    const n = parseInt(sOnly[1], 10);
+    if (!isNaN(n) && n > 0) return n;
+  }
+
+  return null;
+}
+
+export interface FetchAllShowTorrentsOptions {
+  imdb_id?: string;
+  search?: string;
+  maxPages?: number;
+  concurrency?: number;
+  shouldAbort?: () => boolean;
+  onProgress?: (update: {
+    torrents: EztvTorrent[];
+    totalCount: number;
+    loadedPages: number;
+    totalPages: number;
+    isComplete: boolean;
+    resolvedImdbId?: string;
+    resolvedTitle?: string;
+    showMeta?: TvShowInfo | null;
+  }) => void;
+}
+
+/**
+ * Fetch ALL pages of EZTV releases for a specific TV series (beyond the 100-item page 1 cap)
+ * so every season and episode is available. Streams page 1 immediately via onProgress,
+ * then fetches remaining pages in bounded parallel batches.
+ */
+export async function fetchAllEztvTorrentsForShow(
+  options: FetchAllShowTorrentsOptions
+): Promise<EztvApiResponse> {
+  const {
+    imdb_id,
+    search,
+    maxPages = 30,
+    concurrency = 4,
+    shouldAbort,
+    onProgress
+  } = options;
+
+  const pageSize = 100;
+  const firstRes = await fetchEztvTorrents({
+    imdb_id,
+    search,
+    page: 1,
+    limit: pageSize
+  });
+
+  if (shouldAbort?.()) return firstRes;
+
+  const seenKeys = new Set<string>();
+  const allTorrents: EztvTorrent[] = [];
+  const appendUnique = (items: EztvTorrent[]) => {
+    for (const t of items) {
+      const key = String(t.hash || t.id || t.title || '');
+      if (!key || seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      allTorrents.push(t);
+    }
+  };
+
+  appendUnique(Array.isArray(firstRes.torrents) ? firstRes.torrents : []);
+
+  const reportedTotal = Number(firstRes.torrents_count || allTorrents.length);
+  const totalPages = Math.min(
+    maxPages,
+    Math.max(1, Math.ceil(reportedTotal / pageSize))
+  );
+  const resolvedImdbId = firstRes.imdb_id
+    ? String(firstRes.imdb_id).replace(/^tt/i, '').trim()
+    : (imdb_id ? imdb_id.replace(/^tt/i, '').trim() : undefined);
+
+  const hasMorePages =
+    totalPages > 1 &&
+    (firstRes.torrents?.length || 0) >= Math.min(pageSize, 50) &&
+    Boolean(resolvedImdbId || search);
+
+  onProgress?.({
+    torrents: [...allTorrents],
+    totalCount: reportedTotal,
+    loadedPages: 1,
+    totalPages: hasMorePages ? totalPages : 1,
+    isComplete: !hasMorePages,
+    resolvedImdbId,
+    resolvedTitle: firstRes.resolved_title,
+    showMeta: firstRes.show_meta
+  });
+
+  if (!hasMorePages) {
+    return {
+      ...firstRes,
+      torrents: allTorrents,
+      torrents_count: Math.max(reportedTotal, allTorrents.length)
+    };
+  }
+
+  let loadedPages = 1;
+  let stopPaging = false;
+
+  for (let startPage = 2; startPage <= totalPages && !stopPaging; startPage += concurrency) {
+    if (shouldAbort?.()) break;
+
+    const batchPages: number[] = [];
+    for (let p = startPage; p < startPage + concurrency && p <= totalPages; p++) {
+      batchPages.push(p);
+    }
+
+    const batchResults = await Promise.allSettled(
+      batchPages.map((p) =>
+        fetchEztvTorrents({
+          imdb_id: resolvedImdbId || imdb_id,
+          search: resolvedImdbId ? undefined : search,
+          page: p,
+          limit: pageSize
+        })
+      )
+    );
+
+    if (shouldAbort?.()) break;
+
+    let addedInBatch = 0;
+    for (const res of batchResults) {
+      loadedPages++;
+      if (res.status === 'fulfilled' && Array.isArray(res.value.torrents)) {
+        const before = allTorrents.length;
+        appendUnique(res.value.torrents);
+        addedInBatch += allTorrents.length - before;
+        if (res.value.torrents.length === 0) {
+          stopPaging = true;
+        }
+      }
+    }
+
+    if (addedInBatch === 0) {
+      stopPaging = true;
+    }
+
+    const isLastBatch = startPage + concurrency > totalPages || stopPaging;
+    onProgress?.({
+      torrents: [...allTorrents],
+      totalCount: Math.max(reportedTotal, allTorrents.length),
+      loadedPages: Math.min(loadedPages, totalPages),
+      totalPages,
+      isComplete: isLastBatch,
+      resolvedImdbId,
+      resolvedTitle: firstRes.resolved_title,
+      showMeta: firstRes.show_meta
+    });
+  }
+
+  return {
+    ...firstRes,
+    torrents: allTorrents,
+    torrents_count: Math.max(reportedTotal, allTorrents.length)
+  };
+}
+
+/**
  * Convenience helper to fetch EZTV releases for a movie or TV show by its IMDb code
  */
 export async function fetchEztvByImdb(imdbCode: string, page: number = 1, limit: number = 50): Promise<EztvApiResponse> {
