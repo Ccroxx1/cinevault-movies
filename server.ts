@@ -952,10 +952,11 @@ export function extractShowTitleAndYear(rawTitle: string): { title: string; year
   if (!rawTitle) return { title: '', year: undefined };
   let cleaned = rawTitle;
 
-  // Cut off at S01E01, S01, Season 1, etc.
-  cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,2})?\b.*$/i, '');
-  cleaned = cleaned.replace(/\bseason\s*\d{1,2}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bepisode\s*\d{1,2}\b.*$/i, '');
+  // Cut off at S01E01, S01, 1x01, Season 1, Seasons 1-5, etc.
+  cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,3})?\b.*$/i, '');
+  cleaned = cleaned.replace(/\b\d{1,2}x\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bseasons?\s*\d{1,2}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bepisodes?\s*\d{1,3}\b.*$/i, '');
 
   // Cut off common release tags and scene group names
   cleaned = cleaned.replace(/\b(1080p|720p|2160p|4k|uhd|hevc|x265|x264|web-?dl|webrip|hdtv|bluray|eztv|xvid|afg|megusta|msd)\b.*$/gi, '');
@@ -976,6 +977,237 @@ export function extractShowTitleAndYear(rawTitle: string): { title: string; year
 
 export function extractShowTitleFromRelease(rawTitle: string): string {
   return extractShowTitleAndYear(rawTitle).title;
+}
+
+function normalizeShowTitleForMatch(title: string): string {
+  return (title || '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/\bsvu\b/g, 'special victims unit')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\b(?:19|20)\d{2}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+const OPTIONAL_TITLE_PREFIXES = /^(?:the|a|an|marvels|marvel|dc|dcs|disney|disneys|tyler perrys)\s+/;
+const ALLOWED_TRAILING_PACK_WORDS = new Set([
+  'complete', 'series', 'season', 'seasons', 'all', 'pack', 'packs', 'remux',
+  'collection', 'extras', 'extra', 'repack', 'proper', 'uncut', 'extended',
+  'us', 'uk', 'au', 'ca', 'part', 'vol', 'volume', 'special', 'specials'
+]);
+
+export function doesReleaseMatchShowTitle(releaseTitle: string, expectedShowName: string): boolean {
+  const normExpected = normalizeShowTitleForMatch(expectedShowName);
+  if (!normExpected) return true;
+
+  const extracted = extractShowTitleFromRelease(releaseTitle);
+  const normExtracted = normalizeShowTitleForMatch(extracted);
+  if (!normExtracted) return true;
+
+  if (normExtracted === normExpected) return true;
+
+  const stripPrefix = (s: string) => s.replace(OPTIONAL_TITLE_PREFIXES, '').trim();
+  const expNoPrefix = stripPrefix(normExpected);
+  const extNoPrefix = stripPrefix(normExtracted);
+  if (expNoPrefix && extNoPrefix === expNoPrefix) return true;
+
+  // Allow country suffix (e.g. "the office us") or trailing pack/edition words
+  if (normExtracted.startsWith(normExpected + ' ')) {
+    const remainder = normExtracted.slice(normExpected.length + 1).trim().split(' ');
+    if (remainder.every((w) => ALLOWED_TRAILING_PACK_WORDS.has(w) || /^\d+$/.test(w))) {
+      return true;
+    }
+  }
+  if (expNoPrefix && extNoPrefix.startsWith(expNoPrefix + ' ')) {
+    const remainder = extNoPrefix.slice(expNoPrefix.length + 1).trim().split(' ');
+    if (remainder.every((w) => ALLOWED_TRAILING_PACK_WORDS.has(w) || /^\d+$/.test(w))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// Resolve TV show by IMDb ID via TVmaze (cached)
+async function resolveTvShowByImdb(rawImdb: string): Promise<ShowSearchResult | null> {
+  const cleanDigits = rawImdb.replace(/^tt/i, '').trim();
+  if (!/^\d{5,9}$/.test(cleanDigits)) return null;
+
+  const cacheKey = `tv_show_imdb:${cleanDigits}`;
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < 7200000) return cached.data as ShowSearchResult;
+
+  try {
+    const res = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=tt${cleanDigits}`, {
+      headers: { 'Accept': 'application/json' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(4500)
+    });
+    if (res.ok) {
+      const show: any = await res.json();
+      if (show && show.name) {
+        const result: ShowSearchResult = {
+          id: show.id,
+          name: show.name,
+          imdb_id: cleanDigits,
+          imdb_code: show.externals?.imdb || `tt${cleanDigits}`,
+          year: show.premiered ? show.premiered.slice(0, 4) : undefined,
+          rating: show.rating?.average || undefined,
+          image: show.image?.medium || show.image?.original || undefined,
+          summary: show.summary ? show.summary.replace(/<[^>]*>?/gm, '').trim() : undefined,
+          genres: show.genres || [],
+          network: show.network?.name || show.webChannel?.name || undefined
+        };
+        cache.set(cacheKey, { timestamp: Date.now(), data: result });
+        return result;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function parseSeasonEpisodeFromTitle(title: string): { season: number; episode: number } {
+  const seMatch = title.match(/\bS(\d{1,2})E(\d{1,3})\b/i) || title.match(/\b(\d{1,2})x(\d{1,3})\b/i);
+  if (seMatch) {
+    return { season: parseInt(seMatch[1], 10) || 0, episode: parseInt(seMatch[2], 10) || 0 };
+  }
+  const sOnly = title.match(/\bS(\d{1,2})\b/i) || title.match(/\bSeason[\s._]*0?(\d{1,2})\b/i);
+  if (sOnly) {
+    return { season: parseInt(sOnly[1], 10) || 0, episode: 0 };
+  }
+  return { season: 0, episode: 0 };
+}
+
+async function queryKnabenOnce(query: string, size: number = 100): Promise<any[]> {
+  try {
+    const res = await fetch('https://api.knaben.org/v1', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json'
+      },
+      body: JSON.stringify({
+        query,
+        size,
+        order_by: 'seeders',
+        categories: [2000000]
+      }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    return Array.isArray(data?.hits) ? data.hits : [];
+  } catch {
+    return [];
+  }
+}
+
+async function fetchKnabenTvReleases(params: {
+  showName: string;
+  imdbDigits?: string;
+  season?: number;
+  episode?: number;
+  tvmazeId?: number;
+}): Promise<any[]> {
+  const { showName, imdbDigits, season, episode, tvmazeId } = params;
+  const cleanName = showName.trim();
+  if (!cleanName) return [];
+
+  const cacheKey = `knaben_tv:${cleanName.toLowerCase()}:${season || ''}:${episode || ''}`;
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < 20 * 60 * 1000) {
+    return cached.data;
+  }
+
+  const queries: Array<{ q: string; size: number }> = [];
+  if (season !== undefined) {
+    const sPad = `S${String(season).padStart(2, '0')}`;
+    const ePad = episode !== undefined ? `E${String(episode).padStart(2, '0')}` : '';
+    queries.push({ q: `${cleanName} ${sPad}${ePad}`, size: 100 });
+  } else {
+    queries.push({ q: cleanName, size: 120 });
+
+    // Determine how many seasons the show has (from TVmaze if available, else check S01..S05)
+    let seasonCount = 5;
+    if (tvmazeId) {
+      try {
+        const sRes = await fetch(`https://api.tvmaze.com/shows/${tvmazeId}/seasons`, {
+          headers: { 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(3000)
+        });
+        if (sRes.ok) {
+          const seasonsList: any[] = await sRes.json();
+          if (Array.isArray(seasonsList) && seasonsList.length > 0) {
+            seasonCount = Math.min(12, seasonsList.length);
+          }
+        }
+      } catch {
+        // default to 5
+      }
+    }
+
+    for (let s = 1; s <= seasonCount; s++) {
+      queries.push({ q: `${cleanName} S${String(s).padStart(2, '0')}E`, size: 35 });
+    }
+  }
+
+  const results = await Promise.allSettled(queries.map((item) => queryKnabenOnce(item.q, item.size)));
+  const seenHashes = new Set<string>();
+  const normalizedTorrents: any[] = [];
+
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const hit of r.value) {
+      if (!hit || !hit.title || !hit.magnetUrl || !hit.hash) continue;
+      if (!doesReleaseMatchShowTitle(hit.title, cleanName)) continue;
+
+      const hashKey = String(hit.hash).toLowerCase();
+      if (seenHashes.has(hashKey)) continue;
+      seenHashes.add(hashKey);
+
+      const seeds = Number(hit.liveSeeders ?? hit.seeders ?? 0);
+      const peers = Number(hit.livePeers ?? hit.peers ?? 0);
+      const parsedSE = parseSeasonEpisodeFromTitle(hit.title);
+
+      if (season !== undefined && parsedSE.season > 0 && parsedSE.season !== season) {
+        // Allow multi-season packs that cover the requested season
+        const rangeMatch = hit.title.match(/\bS(\d{1,2})\s*[-–]\s*S?(\d{1,2})\b/i) || hit.title.match(/\bSeasons?\s*0?(\d{1,2})\s*[-–]\s*0?(\d{1,2})\b/i);
+        if (!rangeMatch || season < parseInt(rangeMatch[1], 10) || season > parseInt(rangeMatch[2], 10)) {
+          continue;
+        }
+      }
+
+      const unixTs = hit.date ? Math.floor(new Date(hit.date).getTime() / 1000) : Math.floor(Date.now() / 1000);
+      normalizedTorrents.push({
+        id: `kn_${hashKey.slice(0, 12)}`,
+        hash: hit.hash,
+        filename: hit.title,
+        episode_url: hit.details || '',
+        torrent_url: hit.link || '',
+        magnet_url: hit.magnetUrl,
+        title: hit.title,
+        imdb_id: imdbDigits || '0',
+        season: parsedSE.season > 0 ? String(parsedSE.season) : '0',
+        episode: parsedSE.episode > 0 ? String(parsedSE.episode) : '0',
+        small_screenshot: '',
+        large_screenshot: '',
+        seeds,
+        peers,
+        date_released_unix: Number.isFinite(unixTs) ? unixTs : Math.floor(Date.now() / 1000),
+        size_bytes: String(hit.bytes || 0),
+        source_tracker: hit.tracker || 'Multi-Tracker'
+      });
+    }
+  }
+
+  // Sort by seeders descending so healthy releases and packs appear first
+  normalizedTorrents.sort((a, b) => (b.seeds || 0) - (a.seeds || 0));
+  cache.set(cacheKey, { timestamp: Date.now(), data: normalizedTorrents });
+  return normalizedTorrents;
 }
 
 // Resolve TV show title to IMDb ID via TVmaze (primary) with Wikidata fallback
@@ -2139,11 +2371,19 @@ app.get(['/api/eztv', '/api/eztv/torrents', '/api/eztv/get-torrents'], async (re
 
     if (rawImdb) {
       effectiveImdbId = rawImdb.replace(/^tt/i, '').trim();
+      if (effectiveImdbId) {
+        showMeta = await resolveTvShowByImdb(effectiveImdbId);
+        if (showMeta) resolvedTitle = showMeta.name;
+      }
     } else if (rawSearch) {
       if (/^tt\d{5,9}$/i.test(rawSearch)) {
         effectiveImdbId = rawSearch.replace(/^tt/i, '');
+        showMeta = await resolveTvShowByImdb(effectiveImdbId);
+        if (showMeta) resolvedTitle = showMeta.name;
       } else if (/^\d{6,8}$/.test(rawSearch)) {
         effectiveImdbId = rawSearch;
+        showMeta = await resolveTvShowByImdb(effectiveImdbId);
+        if (showMeta) resolvedTitle = showMeta.name;
       } else {
         searchParsing = extractShowSearch(rawSearch);
         showMeta = await resolveTvShowByTitle(rawSearch);
@@ -2170,24 +2410,101 @@ app.get(['/api/eztv', '/api/eztv/torrents', '/api/eztv/get-torrents'], async (re
       });
     }
 
-    const upstreamParams: Record<string, string> = {
-      page: String(page),
-      limit: String(limit)
-    };
+    const expectedShowName = showMeta?.name || resolvedTitle || searchParsing?.cleanedTitle || '';
+    const mergedPoolCacheKey = `merged_tv_pool:${effectiveImdbId || expectedShowName.toLowerCase()}:${searchParsing?.season || ''}:${searchParsing?.episode || ''}`;
+    const cachedMergedPool = cache.get(mergedPoolCacheKey);
 
-    if (effectiveImdbId) {
-      upstreamParams.imdb_id = effectiveImdbId;
-    }
+    let torrents: any[] = [];
+    let totalCount = 0;
 
-    const result = await fetchEztvFromMirrors(upstreamParams);
-    let torrents = Array.isArray(result.torrents) ? result.torrents : [];
+    if (cachedMergedPool && Date.now() - cachedMergedPool.timestamp < 15 * 60 * 1000) {
+      const pool: any[] = cachedMergedPool.data;
+      totalCount = pool.length;
+      const startIdx = (page - 1) * limit;
+      torrents = pool.slice(startIdx, startIdx + limit);
+    } else {
+      const upstreamParams: Record<string, string> = {
+        page: String(page),
+        limit: String(limit)
+      };
 
-    // If season filter was extracted from the search query (e.g. "Breaking Bad S02" or "Stranger Things season 4")
-    if (searchParsing?.season !== undefined && torrents.length > 0) {
-      const sStr = String(searchParsing.season);
-      const filtered = torrents.filter((t: any) => String(t.season) === sStr || (t.title && new RegExp(`[\\b_\\.]S0?${sStr}[\\b_\\.]`, 'i').test(t.title)));
-      if (filtered.length > 0) {
-        torrents = filtered;
+      if (effectiveImdbId) {
+        upstreamParams.imdb_id = effectiveImdbId;
+      }
+
+      let result: any = { torrents: [], torrents_count: 0 };
+      try {
+        result = await fetchEztvFromMirrors(upstreamParams);
+      } catch {
+        result = { torrents: [], torrents_count: 0 };
+      }
+
+      const rawEztvTorrents = Array.isArray(result.torrents) ? result.torrents : [];
+      // Filter out mis-tagged EZTV torrents (e.g., "Breaking Brad" under Breaking Bad's IMDb ID)
+      let validEztvTorrents = expectedShowName
+        ? rawEztvTorrents.filter((t: any) => doesReleaseMatchShowTitle(t.title, expectedShowName))
+        : rawEztvTorrents;
+
+      // If season filter was extracted from the search query (e.g. "Breaking Bad S02")
+      if (searchParsing?.season !== undefined && validEztvTorrents.length > 0) {
+        const sStr = String(searchParsing.season);
+        validEztvTorrents = validEztvTorrents.filter(
+          (t: any) => String(t.season) === sStr || (t.title && new RegExp(`[\\b_\\.]S0?${sStr}(?:E\\d+|[\\b_\\.])`, 'i').test(t.title))
+        );
+      }
+
+      const eztvWasMismatched = rawEztvTorrents.length > 0 && validEztvTorrents.length === 0;
+      const eztvReportedCount = eztvWasMismatched
+        ? 0
+        : (rawEztvTorrents.length < limit
+          ? validEztvTorrents.length
+          : Number(result.torrents_count || validEztvTorrents.length));
+
+      // Trigger Knaben multi-tracker enrichment when EZTV has 0/few valid matches or missing season results
+      const shouldUseKnabenFallback =
+        Boolean(expectedShowName) &&
+        ((page === 1 && (validEztvTorrents.length < 20 || eztvWasMismatched)) ||
+          (searchParsing?.season !== undefined && validEztvTorrents.length === 0));
+
+      if (shouldUseKnabenFallback) {
+        const knabenTorrents = await fetchKnabenTvReleases({
+          showName: expectedShowName,
+          imdbDigits: effectiveImdbId,
+          season: searchParsing?.season,
+          episode: searchParsing?.episode,
+          tvmazeId: showMeta?.id
+        });
+
+        const seenHashes = new Set<string>();
+        const mergedPool: any[] = [];
+
+        for (const t of validEztvTorrents) {
+          const hk = String(t.hash || t.id || t.title).toLowerCase();
+          if (!seenHashes.has(hk)) {
+            seenHashes.add(hk);
+            mergedPool.push(t);
+          }
+        }
+        for (const t of knabenTorrents) {
+          const hk = String(t.hash || t.id || t.title).toLowerCase();
+          if (!seenHashes.has(hk)) {
+            seenHashes.add(hk);
+            mergedPool.push(t);
+          }
+        }
+
+        if (mergedPool.length > 0) {
+          cache.set(mergedPoolCacheKey, { timestamp: Date.now(), data: mergedPool });
+          totalCount = mergedPool.length;
+          const startIdx = (page - 1) * limit;
+          torrents = mergedPool.slice(startIdx, startIdx + limit);
+        } else {
+          torrents = validEztvTorrents;
+          totalCount = eztvReportedCount;
+        }
+      } else {
+        torrents = validEztvTorrents;
+        totalCount = eztvReportedCount;
       }
     }
 
@@ -2215,12 +2532,12 @@ app.get(['/api/eztv', '/api/eztv/torrents', '/api/eztv/get-torrents'], async (re
     res.set('Cache-Control', 'public, max-age=180, stale-while-revalidate=1800');
     return res.json({
       status: 'ok',
-      imdb_id: effectiveImdbId || result.imdb_id || null,
+      imdb_id: effectiveImdbId || null,
       resolved_title: resolvedTitle || (showMeta ? showMeta.name : null),
       show_meta: showMeta || null,
-      torrents_count: result.torrents_count || torrents.length,
-      limit: result.limit || limit,
-      page: result.page || page,
+      torrents_count: totalCount,
+      limit,
+      page,
       torrents: enrichedTorrents
     });
   } catch (err: any) {

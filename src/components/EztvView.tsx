@@ -25,6 +25,8 @@ import {
   fetchEztvTorrents,
   fetchAllEztvTorrentsForShow,
   parseSeasonFromEztv,
+  parseSeasonRangeFromEztv,
+  parseSeasonsCoveredByEztv,
   searchTvShows,
   formatEztvBytes,
   formatEztvDate,
@@ -117,11 +119,16 @@ const ReleaseGridCard: React.FC<ReleaseGridCardProps> = ({
 
   const currentPosterSrc = posterCandidates[candidateIndex] || CINEVAULT_POSTER_FALLBACK;
 
-  const episodeBadge = torrent.season && torrent.episode
-    ? `S${String(torrent.season).padStart(2, '0')}E${String(torrent.episode).padStart(2, '0')}`
-    : torrent.season
-    ? `Season ${torrent.season}`
-    : 'Release';
+  const sNum = parseInt(String(torrent.season || '0'), 10);
+  const eNum = parseInt(String(torrent.episode || '0'), 10);
+  const seasonRange = parseSeasonRangeFromEztv(torrent);
+  const episodeBadge = sNum > 0 && eNum > 0
+    ? `S${String(sNum).padStart(2, '0')}E${String(eNum).padStart(2, '0')}`
+    : seasonRange
+    ? `S${String(seasonRange[0]).padStart(2, '0')}–S${String(seasonRange[1]).padStart(2, '0')} Pack`
+    : sNum > 0
+    ? `Season ${sNum}`
+    : 'Pack / Release';
 
   const isTopCard = index !== undefined && index < 6;
   const [cardRef, isObserved] = useIntersectionLazyLoad<HTMLDivElement>({
@@ -302,11 +309,33 @@ const EztvReleaseRow: React.FC<EztvReleaseRowProps> = ({
         <div className="flex-1 min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
             {/* Season / Episode Badge */}
-            {torrent.season && torrent.episode && (
-              <span className="px-2 py-0.5 rounded-md cv-nav-soft-active font-bold text-xs font-mono">
-                S{String(torrent.season).padStart(2, '0')}E{String(torrent.episode).padStart(2, '0')}
-              </span>
-            )}
+            {(() => {
+              const sNum = parseInt(String(torrent.season || '0'), 10);
+              const eNum = parseInt(String(torrent.episode || '0'), 10);
+              const range = parseSeasonRangeFromEztv(torrent);
+              if (sNum > 0 && eNum > 0) {
+                return (
+                  <span className="px-2 py-0.5 rounded-md cv-nav-soft-active font-bold text-xs font-mono">
+                    S{String(sNum).padStart(2, '0')}E{String(eNum).padStart(2, '0')}
+                  </span>
+                );
+              }
+              if (range) {
+                return (
+                  <span className="px-2 py-0.5 rounded-md cv-nav-soft-active font-bold text-xs font-mono">
+                    S{String(range[0]).padStart(2, '0')}–S{String(range[1]).padStart(2, '0')} Pack
+                  </span>
+                );
+              }
+              if (sNum > 0) {
+                return (
+                  <span className="px-2 py-0.5 rounded-md cv-nav-soft-active font-bold text-xs font-mono">
+                    S{String(sNum).padStart(2, '0')} Pack
+                  </span>
+                );
+              }
+              return null;
+            })()}
 
             {/* Quality Badge */}
             <span className="px-2 py-0.5 rounded-md cv-badge-neutral text-xs font-semibold border">
@@ -827,14 +856,14 @@ export const EztvView: React.FC<EztvViewProps> = ({
     onShowToast(`Launching BitTorrent client for "${torrent.title}"...`, 'info');
   };
 
-  // Extract unique seasons from current results using reliable title + season field parsing
+  // Extract unique seasons from current results using reliable title + season range parsing
   const availableSeasons = useMemo(() => {
     const seasons = new Set<string>();
     torrents.forEach((t) => {
-      const sNum = parseSeasonFromEztv(t);
-      if (sNum && sNum > 0) {
-        seasons.add(String(sNum));
-      }
+      const covered = parseSeasonsCoveredByEztv(t);
+      covered.forEach((sNum) => {
+        if (sNum > 0) seasons.add(String(sNum));
+      });
     });
     return Array.from(seasons).sort((a, b) => parseInt(a, 10) - parseInt(b, 10));
   }, [torrents]);
@@ -852,8 +881,9 @@ export const EztvView: React.FC<EztvViewProps> = ({
 
         // Season filter
         if (selectedSeason !== 'All') {
-          const sNum = parseSeasonFromEztv(t);
-          if (String(sNum || '') !== selectedSeason) return false;
+          const targetS = parseInt(selectedSeason, 10);
+          const covered = parseSeasonsCoveredByEztv(t);
+          if (!covered.includes(targetS)) return false;
         }
 
         // Quality filter

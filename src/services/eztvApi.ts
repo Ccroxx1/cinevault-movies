@@ -280,6 +280,36 @@ export async function fetchEztvTorrents(params: EztvFetchParams = {}): Promise<E
 }
 
 /**
+ * Extract multi-season range (e.g. S01-S05, Seasons 1-5) from an EZTV/tracker release title
+ */
+export function parseSeasonRangeFromEztv(torrent: Pick<EztvTorrent, 'title' | 'filename'>): [number, number] | null {
+  const text = `${torrent.title || ''} ${torrent.filename || ''}`;
+  const sRange = text.match(/\bS(\d{1,2})(?:[\s._]*[-–][\s._]*S?(\d{1,2}))+\b/i)
+    || text.match(/\bSeasons?[\s._]*0?(\d{1,2})\s*(?:[-–]|to)\s*(?:Seasons?[\s._]*)?0?(\d{1,2})\b/i);
+  if (sRange) {
+    const start = parseInt(sRange[1], 10);
+    const end = parseInt(sRange[2], 10);
+    if (!isNaN(start) && !isNaN(end) && start >= 1 && end > start && end <= 30) {
+      return [start, end];
+    }
+  }
+  return null;
+}
+
+/**
+ * Return all season numbers covered by a torrent (handles multi-season packs like S01-S05)
+ */
+export function parseSeasonsCoveredByEztv(torrent: Pick<EztvTorrent, 'season' | 'title' | 'filename'>): number[] {
+  const range = parseSeasonRangeFromEztv(torrent);
+  if (range) {
+    const [start, end] = range;
+    return Array.from({ length: end - start + 1 }, (_, i) => start + i);
+  }
+  const single = parseSeasonFromEztv(torrent);
+  return single && single > 0 ? [single] : [];
+}
+
+/**
  * Extract season number reliably from an EZTV torrent object or release title
  */
 export function parseSeasonFromEztv(torrent: Pick<EztvTorrent, 'season' | 'title' | 'filename'>): number | null {
@@ -293,7 +323,10 @@ export function parseSeasonFromEztv(torrent: Pick<EztvTorrent, 'season' | 'title
   const rawSeason = parseInt(String(torrent.season || '0'), 10);
   if (!isNaN(rawSeason) && rawSeason > 0) return rawSeason;
 
-  const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeason[\s._]*(\d{1,2})\b/i);
+  const range = parseSeasonRangeFromEztv(torrent);
+  if (range) return range[0];
+
+  const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeasons?[\s._]*(\d{1,2})\b/i);
   if (sOnly) {
     const n = parseInt(sOnly[1], 10);
     if (!isNaN(n) && n > 0) return n;
@@ -533,10 +566,11 @@ export function extractShowTitleAndYear(rawTitle: string): { title: string; year
   if (!rawTitle) return { title: '', year: undefined };
   let cleaned = rawTitle;
 
-  // Cut off at S01E01, S01, Season 1, etc.
-  cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,2})?\b.*$/i, '');
-  cleaned = cleaned.replace(/\bseason\s*\d{1,2}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bepisode\s*\d{1,2}\b.*$/i, '');
+  // Cut off at S01E01, S01, 1x01, Season 1, Seasons 1-5, etc.
+  cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,3})?\b.*$/i, '');
+  cleaned = cleaned.replace(/\b\d{1,2}x\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bseasons?\s*\d{1,2}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bepisodes?\s*\d{1,3}\b.*$/i, '');
 
   // Cut off common release tags and scene group names
   cleaned = cleaned.replace(/\b(1080p|720p|2160p|4k|uhd|hevc|x265|x264|web-?dl|webrip|hdtv|bluray|eztv|xvid|afg|megusta|msd)\b.*$/gi, '');

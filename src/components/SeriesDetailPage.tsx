@@ -62,6 +62,8 @@ import { ShareMovieModal } from './ShareMovieModal';
 export interface ParsedReleaseMeta {
   season: number | null;
   episode: number | null;
+  seasonRange: [number, number] | null;
+  isCompleteSeries: boolean;
   isSeasonPack: boolean;
   epTag: string | null;
   qualityInfo: {
@@ -77,37 +79,55 @@ export function parseReleaseMeta(torrent: EztvTorrent): ParsedReleaseMeta {
   const text = `${torrent.title || ''} ${torrent.filename || ''}`;
   let sNum = parseInt(torrent.season || '0', 10);
   let eNum: number | null = null;
+  let seasonRange: [number, number] | null = null;
+
+  // Multi-season pack patterns: S01-S05, S01-S02-S03-S04-S05, Seasons 1-5, Season 1 to 5
+  const rangeMatch =
+    text.match(/\bS(\d{1,2})(?:[\s._]*[-–][\s._]*S?(\d{1,2}))+\b/i) ||
+    text.match(/\bSeasons?[\s._]*0?(\d{1,2})\s*(?:[-–]|to)\s*(?:Seasons?[\s._]*)?0?(\d{1,2})\b/i);
+  if (rangeMatch) {
+    const start = parseInt(rangeMatch[1], 10);
+    const end = parseInt(rangeMatch[2], 10);
+    if (!isNaN(start) && !isNaN(end) && start >= 1 && end > start && end <= 30) {
+      seasonRange = [start, end];
+      sNum = start;
+    }
+  }
 
   // Explicit single episode patterns: S03E00, S01E05, 3x00, 1x05, Episode 00
   const seMatch = text.match(/\bS(\d{1,2})E(\d{1,3})\b/i);
   const xMatch = text.match(/\b(\d{1,2})x(\d{1,3})\b/i);
   const epMatch = text.match(/\b(?:Episode|Ep)[\s._]*(\d{1,3})\b/i) || text.match(/\bE(\d{1,3})\b/i);
   const isEpisodeRange = /\b(?:S\d{1,2})?E\d{1,2}[-–]E?\d{1,2}\b/i.test(text);
-  const isExplicitPack = /\b(complete|season[\s._]*pack|full[\s._]*season|all[\s._]*episodes|entire[\s._]*season|seasons?[\s._]*\d+[\s._]*complete|series[\s._]*complete|s\d{1,2}[\s._]*complete|s\d{1,2}[-–]s\d{1,2}|series[\s._]*pack)\b/i.test(text);
+  const isCompleteSeries = /\b(complete[\s._]*series|full[\s._]*series|series[\s._]*complete|all[\s._]*seasons|complete[\s._]*collection)\b/i.test(text);
+  const isExplicitPack =
+    seasonRange !== null ||
+    isCompleteSeries ||
+    /\b(complete|season[\s._]*pack|full[\s._]*season|all[\s._]*episodes|entire[\s._]*season|seasons?[\s._]*\d+[\s._]*complete|s\d{1,2}[\s._]*complete|series[\s._]*pack)\b/i.test(text);
 
-  if (seMatch) {
+  if (seMatch && !seasonRange) {
     sNum = parseInt(seMatch[1], 10);
     eNum = parseInt(seMatch[2], 10);
-  } else if (xMatch) {
+  } else if (xMatch && !seasonRange) {
     sNum = parseInt(xMatch[1], 10);
     eNum = parseInt(xMatch[2], 10);
-  } else if (epMatch) {
+  } else if (epMatch && !seasonRange) {
     eNum = parseInt(epMatch[1], 10);
     if (isNaN(sNum) || sNum <= 0) {
-      const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeason[\s._]*(\d{1,2})\b/i);
+      const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeasons?[\s._]*(\d{1,2})\b/i);
       if (sOnly) sNum = parseInt(sOnly[1], 10);
     }
-  } else if (torrent.episode && torrent.episode !== '0') {
+  } else if (!seasonRange && torrent.episode && torrent.episode !== '0') {
     const parsed = parseInt(torrent.episode, 10);
     if (!isNaN(parsed) && parsed > 0) eNum = parsed;
   }
 
   if (isNaN(sNum) || sNum <= 0) {
-    const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeason[\s._]*(\d{1,2})\b/i);
+    const sOnly = text.match(/\bS(\d{1,2})\b/i) || text.match(/\bSeasons?[\s._]*(\d{1,2})\b/i);
     if (sOnly) sNum = parseInt(sOnly[1], 10);
   }
 
-  const hasSingleEpisode = eNum !== null && !isEpisodeRange;
+  const hasSingleEpisode = eNum !== null && !isEpisodeRange && seasonRange === null;
   const isSeasonPack = !hasSingleEpisode && (
     isExplicitPack ||
     isEpisodeRange ||
@@ -115,13 +135,21 @@ export function parseReleaseMeta(torrent: EztvTorrent): ParsedReleaseMeta {
   );
 
   const finalSeason = sNum > 0 ? sNum : null;
-  const finalEpisode = eNum !== null && !isNaN(eNum) ? eNum : null;
+  const finalEpisode = !hasSingleEpisode ? null : (eNum !== null && !isNaN(eNum) ? eNum : null);
 
   let epTag: string | null = null;
-  if (finalSeason !== null && finalEpisode !== null) {
+  if (seasonRange) {
+    epTag = `S${String(seasonRange[0]).padStart(2, '0')}–S${String(seasonRange[1]).padStart(2, '0')} Pack`;
+  } else if (finalSeason !== null && finalEpisode !== null) {
     epTag = `S${String(finalSeason).padStart(2, '0')}E${String(finalEpisode).padStart(2, '0')}`;
   } else if (isSeasonPack) {
-    epTag = 'Season Pack';
+    if (isCompleteSeries && !finalSeason) {
+      epTag = 'Complete Series';
+    } else if (finalSeason !== null) {
+      epTag = `S${String(finalSeason).padStart(2, '0')} Pack`;
+    } else {
+      epTag = 'Season Pack';
+    }
   } else if (finalEpisode !== null) {
     epTag = `E${String(finalEpisode).padStart(2, '0')}`;
   }
@@ -131,10 +159,26 @@ export function parseReleaseMeta(torrent: EztvTorrent): ParsedReleaseMeta {
   return {
     season: finalSeason,
     episode: finalEpisode,
+    seasonRange,
+    isCompleteSeries,
     isSeasonPack,
     epTag,
     qualityInfo
   };
+}
+
+function getCoveredSeasons(meta: ParsedReleaseMeta, guideSeasons: number[] = []): number[] {
+  if (meta.seasonRange) {
+    const [start, end] = meta.seasonRange;
+    return Array.from({ length: Math.min(30, end) - start + 1 }, (_, i) => start + i);
+  }
+  if (meta.isCompleteSeries && !meta.season && guideSeasons.length > 0) {
+    return guideSeasons;
+  }
+  if (meta.season && meta.season > 0) {
+    return [meta.season];
+  }
+  return [];
 }
 
 interface SeriesDetailPageProps {
@@ -606,6 +650,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   // Next up to watch episode detection
   const nextUpEpisode = useMemo(() => {
     if (!show?.episodes || show.episodes.length === 0) return null;
+    const gSeasons = Array.from(new Set(show.episodes.map((e) => e.season).filter((s) => s > 0)));
     const sorted = [...show.episodes].sort((a, b) => {
       if (a.season !== b.season) return a.season - b.season;
       return a.number - b.number;
@@ -618,10 +663,22 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
           const meta = parseReleaseMeta(t);
           return meta.season === ep.season && meta.episode === ep.number;
         }).sort((a, b) => (b.seeds || 0) - (a.seeds || 0));
+
+        const matchingPack = matchingTorrents.length === 0
+          ? torrents
+              .filter((t) => {
+                const meta = parseReleaseMeta(t);
+                return meta.isSeasonPack && getCoveredSeasons(meta, gSeasons).includes(ep.season);
+              })
+              .sort((a, b) => (b.seeds || 0) - (a.seeds || 0))[0] || null
+          : null;
+
         return {
           ep,
           tag: epTag,
           matchingTorrent: matchingTorrents[0] || null,
+          matchingPack,
+          matchingPackTag: matchingPack ? parseReleaseMeta(matchingPack).epTag : null,
           allTorrents: matchingTorrents
         };
       }
@@ -645,9 +702,12 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
 
   // Copy all season magnets helper
   const handleCopySeasonMagnets = (seasonNum: number) => {
+    const gSeasons = show?.episodes
+      ? Array.from(new Set(show.episodes.map((e) => e.season).filter((s) => s > 0)))
+      : [];
     const seasonTorrents = torrents.filter(t => {
       const meta = parseReleaseMeta(t);
-      return meta.season === seasonNum;
+      return getCoveredSeasons(meta, gSeasons).includes(seasonNum);
     });
 
     const magnetUrls = seasonTorrents
@@ -864,24 +924,27 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
     let packsCount = 0;
     const seasonsWithReleasesSet = new Set<number>();
 
-    torrentsWithMeta.forEach(({ meta }) => {
-      if (meta.isSeasonPack) {
-        packsCount++;
-      }
-      if (meta.season && meta.season > 0) {
-        counts[meta.season] = (counts[meta.season] || 0) + 1;
-        seasonsWithReleasesSet.add(meta.season);
-      }
-    });
-
-    const seasonsWithReleases = Array.from(seasonsWithReleasesSet).sort((a, b) => a - b);
-
     // Guide seasons from show.episodes
     const guideSeasonsSet = new Set<number>();
     show?.episodes?.forEach((e) => {
       if (e.season > 0) guideSeasonsSet.add(e.season);
     });
     const guideSeasons = Array.from(guideSeasonsSet).sort((a, b) => a - b);
+
+    torrentsWithMeta.forEach(({ meta }) => {
+      if (meta.isSeasonPack) {
+        packsCount++;
+      }
+      const covered = getCoveredSeasons(meta, guideSeasons);
+      covered.forEach((s) => {
+        if (s > 0) {
+          counts[s] = (counts[s] || 0) + 1;
+          seasonsWithReleasesSet.add(s);
+        }
+      });
+    });
+
+    const seasonsWithReleases = Array.from(seasonsWithReleasesSet).sort((a, b) => a - b);
 
     // Seasons in guide that have 0 releases
     const seasonsWithoutReleases = guideSeasons.filter((s) => !seasonsWithReleasesSet.has(s));
@@ -926,13 +989,14 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
   // Filtered & sorted torrent releases
   const filteredTorrents = useMemo(() => {
     const result = torrentsWithMeta.filter(({ torrent, meta }) => {
-      // Season filter
+      // Season filter (includes multi-season packs & complete series packs)
       if (selectedSeason !== 'All') {
         if (selectedSeason === 'Packs') {
           if (!meta.isSeasonPack) return false;
         } else {
           const sNum = parseInt(selectedSeason, 10);
-          if (meta.season !== sNum) return false;
+          const covered = getCoveredSeasons(meta, seasonStats.guideSeasons);
+          if (!covered.includes(sNum)) return false;
         }
       }
 
@@ -1601,6 +1665,20 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                     >
                       <Magnet size={14} />
                       <span>Play / Magnet</span>
+                    </button>
+                  ) : nextUpEpisode.matchingPack ? (
+                    <button
+                      onClick={() => {
+                        if (nextUpEpisode.matchingPack?.magnet_url) {
+                          onCopyMagnet(nextUpEpisode.matchingPack.magnet_url, nextUpEpisode.matchingPack.title);
+                          window.location.href = nextUpEpisode.matchingPack.magnet_url;
+                        }
+                      }}
+                      className="px-3.5 py-2 rounded-xl cv-btn-playback font-bold text-xs flex items-center gap-1.5 shadow-md cursor-pointer transition-colors"
+                      title={`Download ${nextUpEpisode.matchingPackTag || 'Season Pack'} (${formatEztvBytes(nextUpEpisode.matchingPack.size_bytes)})`}
+                    >
+                      <Magnet size={14} />
+                      <span>{nextUpEpisode.matchingPackTag || `S${String(nextUpEpisode.ep.season).padStart(2, '0')} Pack`}</span>
                     </button>
                   ) : (
                     <button
@@ -2408,7 +2486,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                   </div>
                   <div className="flex justify-between py-1">
                     <span className="cv-text-muted">Indexer Source:</span>
-                    <span className="font-semibold cv-text">EZTV API / BitTorrent</span>
+                    <span className="font-semibold cv-text">EZTV &amp; Multi-Tracker BitTorrent</span>
                   </div>
                 </div>
               </div>
@@ -2551,6 +2629,15 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                     }
                     const qualityOptions = Array.from(qualityMap.entries());
 
+                    // Fallback to Season Packs / Complete Series Packs covering this season when individual episode files aren't listed
+                    const seasonPackOptions = qualityOptions.length === 0
+                      ? torrents
+                          .map((t) => ({ t, meta: parseReleaseMeta(t) }))
+                          .filter(({ meta }) => meta.isSeasonPack && getCoveredSeasons(meta, seasonStats.guideSeasons).includes(ep.season))
+                          .sort((a, b) => (b.t.seeds || 0) - (a.t.seeds || 0))
+                          .slice(0, 2)
+                      : [];
+
                     return (
                       <div
                         key={ep.id}
@@ -2639,6 +2726,30 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
                                 >
                                   <Magnet size={11} className="cv-text-accent" />
                                   <span>{label}</span>
+                                  <span className="text-[10px] cv-text-muted font-mono">({formatEztvBytes(t.size_bytes)})</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : seasonPackOptions.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[10px] font-bold cv-text-muted uppercase tracking-wider mr-0.5">
+                                Season Pack:
+                              </span>
+                              {seasonPackOptions.map(({ t, meta }, idx) => (
+                                <button
+                                  type="button"
+                                  key={t.hash || idx}
+                                  onClick={() => {
+                                    if (t.magnet_url) {
+                                      onCopyMagnet(t.magnet_url, t.title);
+                                      window.location.href = t.magnet_url;
+                                    }
+                                  }}
+                                  className="px-2 py-0.5 rounded-md cv-btn-secondary text-[11px] font-semibold transition-colors flex items-center gap-1 cursor-pointer"
+                                  title={`${t.title} (${formatEztvBytes(t.size_bytes)} • ${t.seeds || 0} seeds)`}
+                                >
+                                  <Magnet size={11} className="cv-text-accent" />
+                                  <span>{meta.epTag || `S${String(ep.season).padStart(2, '0')} Pack`} {meta.qualityInfo.quality}</span>
                                   <span className="text-[10px] cv-text-muted font-mono">({formatEztvBytes(t.size_bytes)})</span>
                                 </button>
                               ))}
