@@ -566,11 +566,12 @@ export function extractShowTitleAndYear(rawTitle: string): { title: string; year
   if (!rawTitle) return { title: '', year: undefined };
   let cleaned = rawTitle;
 
-  // Cut off at S01E01, S01, 1x01, Season 1, Seasons 1-5, etc.
+  // Cut off at S01E01, S01, 1x01, Season 1, Seasons.1-5, Complete Series, etc.
   cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,3})?\b.*$/i, '');
   cleaned = cleaned.replace(/\b\d{1,2}x\d{1,3}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bseasons?\s*\d{1,2}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bepisodes?\s*\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bseasons?[\s._]*\d{1,2}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bepisodes?[\s._]*\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\b(?:complete|full)[\s._]*(?:series|collection)\b.*$/i, '');
 
   // Cut off common release tags and scene group names
   cleaned = cleaned.replace(/\b(1080p|720p|2160p|4k|uhd|hevc|x265|x264|web-?dl|webrip|hdtv|bluray|eztv|xvid|afg|megusta|msd)\b.*$/gi, '');

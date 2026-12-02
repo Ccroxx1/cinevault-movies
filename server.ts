@@ -854,6 +854,28 @@ let EZTV_API_MIRRORS = [
   'https://eztv.re/api/get-torrents'
 ];
 
+let eztvMirrorsUnavailableUntil = 0;
+
+async function querySingleEztvMirror(mirror: string, queryString: string, timeoutMs: number): Promise<{ mirror: string; json: any }> {
+  const targetUrl = `${mirror}?${queryString}`;
+  const response = await fetch(targetUrl, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+      'Accept': 'application/json'
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} from ${mirror}`);
+  }
+  const json = await response.json();
+  if (json && typeof json === 'object' && Array.isArray(json.torrents)) {
+    return { mirror, json };
+  }
+  throw new Error(`Invalid payload from ${mirror}`);
+}
+
 async function fetchEztvFromMirrors(params: Record<string, string>): Promise<any> {
   const queryString = new URLSearchParams(params).toString();
   const cacheKey = `eztv:${queryString}`;
@@ -863,33 +885,29 @@ async function fetchEztvFromMirrors(params: Record<string, string>): Promise<any
     return cached.data;
   }
 
+  // Short-circuit when all EZTV mirrors recently timed out so fallbacks trigger immediately
+  if (Date.now() < eztvMirrorsUnavailableUntil) {
+    if (cached && cached.data) return cached.data;
+    throw new Error('EZTV mirrors temporarily unavailable');
+  }
+
   let lastError: any = null;
-  for (let i = 0; i < EZTV_API_MIRRORS.length; i++) {
-    const mirror = EZTV_API_MIRRORS[i];
-    const targetUrl = `${mirror}?${queryString}`;
+  // Race mirrors in fast parallel waves instead of waiting sequentially across 7 timeouts (35s)
+  const waves = [EZTV_API_MIRRORS.slice(0, 3), EZTV_API_MIRRORS.slice(3)];
+  for (const wave of waves) {
+    if (wave.length === 0) continue;
     try {
-      const response = await fetch(targetUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-          'Accept': 'application/json'
-        },
-        redirect: 'follow',
-        signal: AbortSignal.timeout(5000)
-      });
-      if (response.ok) {
-        const json = await response.json();
-        if (json && typeof json === 'object' && Array.isArray(json.torrents)) {
-          cache.set(cacheKey, { timestamp: Date.now(), data: json });
-          // Prioritize fastest responding mirror for future requests
-          if (i > 0) {
-            EZTV_API_MIRRORS.splice(i, 1);
-            EZTV_API_MIRRORS.unshift(mirror);
-          }
-          return json;
-        }
+      const winner = await Promise.any(wave.map((m) => querySingleEztvMirror(m, queryString, 3500)));
+      cache.set(cacheKey, { timestamp: Date.now(), data: winner.json });
+      eztvMirrorsUnavailableUntil = 0;
+      const idx = EZTV_API_MIRRORS.indexOf(winner.mirror);
+      if (idx > 0) {
+        EZTV_API_MIRRORS.splice(idx, 1);
+        EZTV_API_MIRRORS.unshift(winner.mirror);
       }
+      return winner.json;
     } catch (err: any) {
-      lastError = err;
+      lastError = err?.errors?.[0] || err;
     }
   }
 
@@ -899,6 +917,7 @@ async function fetchEztvFromMirrors(params: Record<string, string>): Promise<any
     return cached.data;
   }
 
+  eztvMirrorsUnavailableUntil = Date.now() + 90 * 1000;
   throw lastError || new Error('All EZTV mirrors failed to respond.');
 }
 
@@ -952,11 +971,12 @@ export function extractShowTitleAndYear(rawTitle: string): { title: string; year
   if (!rawTitle) return { title: '', year: undefined };
   let cleaned = rawTitle;
 
-  // Cut off at S01E01, S01, 1x01, Season 1, Seasons 1-5, etc.
+  // Cut off at S01E01, S01, 1x01, Season 1, Seasons.1-5, Complete Series, etc.
   cleaned = cleaned.replace(/\bS\d{1,2}(?:E\d{1,3})?\b.*$/i, '');
   cleaned = cleaned.replace(/\b\d{1,2}x\d{1,3}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bseasons?\s*\d{1,2}\b.*$/i, '');
-  cleaned = cleaned.replace(/\bepisodes?\s*\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bseasons?[\s._]*\d{1,2}\b.*$/i, '');
+  cleaned = cleaned.replace(/\bepisodes?[\s._]*\d{1,3}\b.*$/i, '');
+  cleaned = cleaned.replace(/\b(?:complete|full)[\s._]*(?:series|collection)\b.*$/i, '');
 
   // Cut off common release tags and scene group names
   cleaned = cleaned.replace(/\b(1080p|720p|2160p|4k|uhd|hevc|x265|x264|web-?dl|webrip|hdtv|bluray|eztv|xvid|afg|megusta|msd)\b.*$/gi, '');
@@ -1082,20 +1102,27 @@ function parseSeasonEpisodeFromTitle(title: string): { season: number; episode: 
   return { season: 0, episode: 0 };
 }
 
-async function queryKnabenOnce(query: string, size: number = 100): Promise<any[]> {
+async function queryKnabenOnce(
+  query?: string,
+  size: number = 100,
+  orderBy: 'seeders' | 'date' = 'seeders'
+): Promise<any[]> {
   try {
+    const payload: Record<string, any> = {
+      size,
+      order_by: orderBy,
+      categories: [2000000]
+    };
+    if (query && query.trim().length > 0) {
+      payload.query = query.trim();
+    }
     const res = await fetch('https://api.knaben.org/v1', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json'
       },
-      body: JSON.stringify({
-        query,
-        size,
-        order_by: 'seeders',
-        categories: [2000000]
-      }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(5000)
     });
     if (!res.ok) return [];
@@ -1104,6 +1131,57 @@ async function queryKnabenOnce(query: string, size: number = 100): Promise<any[]
   } catch {
     return [];
   }
+}
+
+async function fetchKnabenLatestTvReleases(): Promise<any[]> {
+  const results = await Promise.allSettled([
+    queryKnabenOnce(undefined, 150, 'date'),
+    queryKnabenOnce('eztv', 150, 'date'),
+    queryKnabenOnce('1080p', 120, 'seeders')
+  ]);
+
+  const seenHashes = new Set<string>();
+  const normalizedTorrents: any[] = [];
+  const episodeMarkerRegex = /\b(?:S\d{1,2}(?:E\d{1,3})?|\d{1,2}x\d{1,3}|Seasons?\s*\d{1,2})\b/i;
+
+  for (const r of results) {
+    if (r.status !== 'fulfilled') continue;
+    for (const hit of r.value) {
+      if (!hit || !hit.title || !hit.magnetUrl || !hit.hash) continue;
+      if (!episodeMarkerRegex.test(hit.title)) continue;
+
+      const hashKey = String(hit.hash).toLowerCase();
+      if (seenHashes.has(hashKey)) continue;
+      seenHashes.add(hashKey);
+
+      const seeds = Number(hit.liveSeeders ?? hit.seeders ?? 0);
+      const peers = Number(hit.livePeers ?? hit.peers ?? 0);
+      const parsedSE = parseSeasonEpisodeFromTitle(hit.title);
+      const unixTs = hit.date ? Math.floor(new Date(hit.date).getTime() / 1000) : Math.floor(Date.now() / 1000);
+
+      normalizedTorrents.push({
+        id: `kn_${hashKey.slice(0, 12)}`,
+        hash: hit.hash,
+        filename: hit.title,
+        episode_url: hit.details || '',
+        torrent_url: hit.link || '',
+        magnet_url: hit.magnetUrl,
+        title: hit.title,
+        imdb_id: '0',
+        season: parsedSE.season > 0 ? String(parsedSE.season) : '0',
+        episode: parsedSE.episode > 0 ? String(parsedSE.episode) : '0',
+        small_screenshot: '',
+        large_screenshot: '',
+        seeds,
+        peers,
+        date_released_unix: Number.isFinite(unixTs) && unixTs > 0 ? unixTs : Math.floor(Date.now() / 1000),
+        size_bytes: String(hit.bytes || 0),
+        source_tracker: hit.tracker || 'Multi-Tracker'
+      });
+    }
+  }
+
+  return normalizedTorrents;
 }
 
 async function fetchKnabenTvReleases(params: {
@@ -2029,12 +2107,12 @@ const KNOWN_TV_APPROVED = [
   { pattern: /detective/i, genres: ['Crime', 'Mystery'] }
 ];
 
-const tvSeriesGenreCache = new Map<string, { eligible: boolean; genres: string[]; name: string; image?: string }>();
+const tvSeriesGenreCache = new Map<string, { eligible: boolean; genres: string[]; name: string; image?: string; imdb_code?: string }>();
 
 async function detectTvSeriesGenres(params: {
   title: string;
   imdb_id?: string;
-}): Promise<{ eligible: boolean; genres: string[]; image?: string }> {
+}): Promise<{ eligible: boolean; genres: string[]; image?: string; imdb_code?: string }> {
   const { title, imdb_id } = params;
   const cleanTitle = extractShowTitleFromRelease(title);
   const cacheKey = (imdb_id && imdb_id !== '0') ? `tt${imdb_id}` : cleanTitle.toLowerCase();
@@ -2042,7 +2120,7 @@ async function detectTvSeriesGenres(params: {
   // 1. In-memory cache check
   const cached = tvSeriesGenreCache.get(cacheKey);
   if (cached) {
-    return { eligible: cached.eligible, genres: cached.genres, image: cached.image };
+    return { eligible: cached.eligible, genres: cached.genres, image: cached.image, imdb_code: cached.imdb_code };
   }
 
   // 2. Known exclusion check (unless also explicitly in known approved)
@@ -2090,14 +2168,17 @@ async function detectTvSeriesGenres(params: {
       const rawGenres: string[] = Array.isArray(show.genres) ? show.genres : [];
       const approvedList = rawGenres.filter((g: string) => APPROVED_TV_GENRES.has(g.toLowerCase()));
       const showImage = show.image?.medium || show.image?.original || undefined;
+      const showImdbCode = typeof show.externals?.imdb === 'string' && /^tt\d{5,9}$/i.test(show.externals.imdb)
+        ? show.externals.imdb
+        : undefined;
 
       if (approvedList.length === 0) {
-        tvSeriesGenreCache.set(cacheKey, { eligible: false, genres: rawGenres, name: show.name || cleanTitle, image: showImage });
-        return { eligible: false, genres: rawGenres };
+        tvSeriesGenreCache.set(cacheKey, { eligible: false, genres: rawGenres, name: show.name || cleanTitle, image: showImage, imdb_code: showImdbCode });
+        return { eligible: false, genres: rawGenres, imdb_code: showImdbCode };
       }
 
-      tvSeriesGenreCache.set(cacheKey, { eligible: true, genres: approvedList, name: show.name || cleanTitle, image: showImage });
-      return { eligible: true, genres: approvedList, image: showImage };
+      tvSeriesGenreCache.set(cacheKey, { eligible: true, genres: approvedList, name: show.name || cleanTitle, image: showImage, imdb_code: showImdbCode });
+      return { eligible: true, genres: approvedList, image: showImage, imdb_code: showImdbCode };
     }
   } catch (err) {
     // Graceful fallback
@@ -2120,12 +2201,13 @@ let latestEligibleReleasesCache: {
   timestamp: number;
   releases: any[];
   sourceLimited: boolean;
+  usedFallback?: boolean;
 } | null = null;
 let latestEligibleReleasesPromise: Promise<any[]> | null = null;
 
 const EZTV_SOURCE_PAGE_SIZE = 100;
-const EZTV_SOURCE_PAGE_BATCH_SIZE = process.env.VERCEL ? 5 : 10;
-const EZTV_MAX_SOURCE_PAGES = process.env.VERCEL ? 5 : 20;
+const EZTV_SOURCE_PAGE_BATCH_SIZE = 4;
+const EZTV_MAX_SOURCE_PAGES = process.env.VERCEL ? 4 : 12;
 const TVMAZE_LOOKUP_CONCURRENCY = 16;
 const LATEST_RELEASES_CACHE_TTL_MS = 30 * 60 * 1000;
 
@@ -2134,15 +2216,15 @@ function getEztvReleaseTimestampMs(torrent: any): number {
   return Number.isFinite(timestamp) && timestamp > 0 ? timestamp * 1000 : 0;
 }
 
-async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceLimited: boolean }> {
+async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceLimited: boolean; usedFallback: boolean }> {
   const rawTorrents: any[] = [];
   const seenIds = new Set<string>();
   let sourceLimited = false;
+  let usedFallback = false;
   const startedAt = Date.now();
   const maxCrawlMs = process.env.VERCEL ? 4500 : 12000;
 
-  // Fetch bounded page batches in parallel; process each batch in source order
-  // and collect all releases from the upstream EZTV browse feed.
+  // Fetch bounded page batches with allSettled so partial mirror timeouts never discard succeeded pages
   for (let firstPage = 1; ; firstPage += EZTV_SOURCE_PAGE_BATCH_SIZE) {
     if (firstPage > EZTV_MAX_SOURCE_PAGES || Date.now() - startedAt > maxCrawlMs) {
       sourceLimited = true;
@@ -2150,7 +2232,7 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
     }
 
     const batchSize = Math.min(EZTV_SOURCE_PAGE_BATCH_SIZE, EZTV_MAX_SOURCE_PAGES - firstPage + 1);
-    const responses = await Promise.all(
+    const settledResponses = await Promise.allSettled(
       Array.from({ length: batchSize }, (_, offset) =>
         fetchEztvFromMirrors({
           limit: String(EZTV_SOURCE_PAGE_SIZE),
@@ -2159,10 +2241,15 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
       )
     );
     let sourceExhausted = false;
+    let fulfilledCount = 0;
 
-    for (let offset = 0; offset < responses.length; offset++) {
+    for (let offset = 0; offset < settledResponses.length; offset++) {
+      const settled = settledResponses[offset];
+      if (settled.status !== 'fulfilled') continue;
+      fulfilledCount++;
+
       const sourcePage = firstPage + offset;
-      const response = responses[offset];
+      const response = settled.value;
       const actualPage = Number(response?.page);
       if (Number.isFinite(actualPage) && actualPage < sourcePage) {
         sourceLimited = true;
@@ -2198,14 +2285,33 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
         break;
       }
       if (newReleaseCount === 0) {
-        // Feed has finished serving unique releases (e.g. at end of available pagination)
         sourceLimited = true;
         sourceExhausted = true;
         break;
       }
     }
 
-    if (sourceExhausted) break;
+    if (fulfilledCount === 0 || sourceExhausted) break;
+  }
+
+  // Fallback to multi-tracker Knaben TV feed when EZTV mirrors are unreachable/timed out
+  if (rawTorrents.length === 0) {
+    try {
+      const knabenLatest = await fetchKnabenLatestTvReleases();
+      for (const torrent of knabenLatest) {
+        const key = String(torrent.hash || torrent.id || torrent.title);
+        if (!seenIds.has(key)) {
+          seenIds.add(key);
+          rawTorrents.push(torrent);
+        }
+      }
+      if (rawTorrents.length > 0) {
+        usedFallback = true;
+        sourceLimited = false;
+      }
+    } catch {
+      // ignore fallback errors gracefully
+    }
   }
 
   const showsByKey = new Map<string, { cleanTitle: string; torrent: any }>();
@@ -2218,7 +2324,7 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
   }
 
   const showEntries = Array.from(showsByKey.entries());
-  const genreByShow = new Map<string, { eligible: boolean; genres: string[]; image?: string }>();
+  const genreByShow = new Map<string, { eligible: boolean; genres: string[]; image?: string; imdb_code?: string }>();
   let nextShowIndex = 0;
   const lookupWorkers = Math.min(TVMAZE_LOOKUP_CONCURRENCY, showEntries.length);
   await Promise.all(Array.from({ length: lookupWorkers }, async () => {
@@ -2240,13 +2346,17 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
     const genreInfo = genreByShow.get(key);
     if (!genreInfo) continue;
     if (genreInfo.eligible) {
-      const imdb = (torrent.imdb_id && torrent.imdb_id !== '0') ? `tt${torrent.imdb_id}` : '';
+      const resolvedImdbDigits = (torrent.imdb_id && torrent.imdb_id !== '0')
+        ? String(torrent.imdb_id).replace(/^tt/i, '')
+        : (genreInfo.imdb_code ? genreInfo.imdb_code.replace(/^tt/i, '') : '0');
+      const imdb = resolvedImdbDigits !== '0' ? `tt${resolvedImdbDigits}` : '';
       const posterUrl = genreInfo.image || (imdb
         ? `/api/poster?imdb=${imdb}&size=small`
         : (cleanTitle ? `/api/poster?title=${encodeURIComponent(cleanTitle)}&type=tv&size=small` : undefined));
 
       eligible.push({
         ...torrent,
+        imdb_id: resolvedImdbDigits,
         clean_title: cleanTitle,
         genres: genreInfo.genres,
         image: genreInfo.image,
@@ -2256,18 +2366,21 @@ async function buildLatestEligibleReleases(): Promise<{ releases: any[]; sourceL
   }
 
   eligible.sort((a, b) => getEztvReleaseTimestampMs(b) - getEztvReleaseTimestampMs(a));
-  return { releases: eligible, sourceLimited };
+  return { releases: eligible, sourceLimited, usedFallback };
 }
 
 function refreshLatestEligibleReleases(): Promise<any[]> {
   if (!latestEligibleReleasesPromise) {
     latestEligibleReleasesPromise = buildLatestEligibleReleases()
       .then((result) => {
-        latestEligibleReleasesCache = {
-          timestamp: Date.now(),
-          releases: result.releases,
-          sourceLimited: result.sourceLimited
-        };
+        if (result.releases.length > 0 || !latestEligibleReleasesCache) {
+          latestEligibleReleasesCache = {
+            timestamp: result.releases.length > 0 ? Date.now() : Date.now() - LATEST_RELEASES_CACHE_TTL_MS + 30 * 1000,
+            releases: result.releases,
+            sourceLimited: result.sourceLimited,
+            usedFallback: result.usedFallback
+          };
+        }
         return result.releases;
       })
       .finally(() => {
@@ -2284,9 +2397,9 @@ async function getLatestEligibleReleases(): Promise<any[]> {
     return latestEligibleReleasesCache.releases;
   }
 
-  if (latestEligibleReleasesCache) {
+  if (latestEligibleReleasesCache && latestEligibleReleasesCache.releases.length > 0) {
     void refreshLatestEligibleReleases().catch((err) => {
-      console.warn('Unable to refresh latest TV releases cache:', err);
+      console.warn('Unable to refresh latest TV releases cache:', err?.message || err);
     });
     return latestEligibleReleasesCache.releases;
   }
@@ -2303,8 +2416,8 @@ async function fetchFilteredLatestReleases(params: {
   let releases: any[] = [];
   try {
     releases = await getLatestEligibleReleases();
-  } catch (err) {
-    console.warn('Error fetching latest filtered releases pool:', err);
+  } catch (err: any) {
+    console.warn('Latest filtered releases fallback notice:', err?.message || err);
     releases = latestEligibleReleasesCache?.releases || [];
   }
 
@@ -2327,7 +2440,7 @@ async function fetchFilteredLatestReleases(params: {
     torrents_count: totalCount,
     page,
     limit,
-    message: latestEligibleReleasesCache?.sourceLimited
+    message: (!latestEligibleReleasesCache?.usedFallback && latestEligibleReleasesCache?.sourceLimited)
       ? 'EZTV limits its browse feed to 100 pages, so releases beyond the upstream feed limit may be unavailable.'
       : undefined
   };
