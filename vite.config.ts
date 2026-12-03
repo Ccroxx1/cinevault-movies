@@ -55,7 +55,8 @@ export default defineConfig(() => {
             /^\/ads\.txt$/,
             /^\/BingSiteAuth\.xml$/,
             /^\/google.*\.html$/,
-            /^\/e35378d088b04d1694d7df64ce04a4dc\.txt$/
+            /^\/e35378d088b04d1694d7df64ce04a4dc\.txt$/,
+            /^\/270e74e5dd8240a79bcaaaae8ca88614\.txt$/
           ],
           runtimeCaching: [
             {

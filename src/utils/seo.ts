@@ -74,9 +74,11 @@ export interface SeoMetaOptions {
   title?: string;
   description?: string;
   canonicalUrl?: string;
+  robots?: string;
   ogImage?: string;
   ogType?: 'website' | 'video.movie' | 'video.tv_show' | 'article';
   movie?: Movie;
+  series?: any;
   breadcrumbs?: { name: string; item: string }[];
 }
 
@@ -108,7 +110,7 @@ export function updateDocumentSeo(options: SeoMetaOptions): void {
 
   // Standard Meta & Robots
   setMetaTag('meta[name="description"]', 'name', 'description', description);
-  setMetaTag('meta[name="robots"]', 'name', 'robots', 'index, follow, max-image-preview:large');
+  setMetaTag('meta[name="robots"]', 'name', 'robots', options.robots || 'index, follow, max-image-preview:large');
 
   // Canonical Link
   let canonicalEl = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
@@ -316,6 +318,33 @@ export function updateDocumentSeo(options: SeoMetaOptions): void {
     }
 
     jsonLdGraph.push(movieJsonLd);
+  }
+
+  if (options.series) {
+    const s = options.series;
+    const tvJsonLd: Record<string, any> = {
+      '@type': 'TVSeries',
+      '@id': `${canonicalUrl}#tvseries`,
+      'name': s.name || title,
+      'url': canonicalUrl,
+      'mainEntityOfPage': { '@id': `${canonicalUrl}/#webpage` }
+    };
+    const imgs = [s.image, s.backdropImage].filter(Boolean);
+    if (imgs.length > 0) tvJsonLd['image'] = imgs;
+    if (s.premiered) tvJsonLd['startDate'] = s.premiered;
+    if (s.ended) tvJsonLd['endDate'] = s.ended;
+    if (Array.isArray(s.genres) && s.genres.length > 0) tvJsonLd['genre'] = s.genres;
+    if (s.summary) tvJsonLd['description'] = String(s.summary).slice(0, 300);
+    if (typeof s.rating === 'number' && s.rating > 0) {
+      tvJsonLd['aggregateRating'] = {
+        '@type': 'AggregateRating',
+        'ratingValue': s.rating,
+        'bestRating': 10,
+        'worstRating': 1,
+        'ratingCount': typeof s.rating_count === 'number' && s.rating_count > 0 ? s.rating_count : 100
+      };
+    }
+    jsonLdGraph.push(tvJsonLd);
   }
 
   scriptEl.textContent = JSON.stringify({

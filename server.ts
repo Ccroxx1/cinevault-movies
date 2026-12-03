@@ -5,7 +5,23 @@ import fs from 'fs';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
-import { buildMovieHtml, getMovieSlug, slugify, SITE_BASE_URL } from './src/utils/htmlBuilder.js';
+import {
+  buildHomepageHtml,
+  buildMovieHtml,
+  buildNotFoundHtml,
+  buildPrivacyHtml,
+  buildSeriesHtml,
+  buildSeriesHubHtml,
+  buildTimeoutFallbackHtml,
+  buildWatchlistHtml,
+  getMovieSlug,
+  getSeriesSlug,
+  slugify,
+  SITE_BASE_URL
+} from './src/utils/htmlBuilder.js';
+import { FALLBACK_FEATURED_MOVIES } from './src/data/fallbackMovies.js';
+import { CURATED_SERIES } from './src/data/fallbackSeries.js';
+import { getIndexNowKeyFiles, submitSitemapToIndexNow, submitUrlsToIndexNow } from './src/utils/indexNow.js';
 
 const currentFilename = typeof __filename !== 'undefined' ? __filename : '';
 const currentDirname = typeof __dirname !== 'undefined' ? __dirname : (currentFilename ? path.dirname(currentFilename) : process.cwd());
@@ -233,6 +249,41 @@ async function fetchFromApi(endpoint: string, queryParams: Record<string, any>):
 
 // Common API Routes
 app.get('/api/health', (req, res) => res.send('CineVault OK'));
+
+// Protected IndexNow Batch Submission Endpoint (requires INDEXNOW_SUBMIT_SECRET or CRON_SECRET)
+app.all('/api/indexnow', async (req, res) => {
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  const expectedSecret = (process.env.INDEXNOW_SUBMIT_SECRET || process.env.CRON_SECRET || '').trim();
+  if (!expectedSecret) {
+    return res.status(503).json({
+      status: 'error',
+      message: 'IndexNow submission endpoint is disabled until INDEXNOW_SUBMIT_SECRET is configured.'
+    });
+  }
+
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
+  const headerSecret = typeof req.headers['x-indexnow-secret'] === 'string' ? req.headers['x-indexnow-secret'].trim() : '';
+  const providedSecret = bearerToken || headerSecret;
+
+  const expectedBuf = Buffer.from(expectedSecret, 'utf-8');
+  const providedBuf = Buffer.from(providedSecret, 'utf-8');
+  if (!providedSecret || expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+    return res.status(401).json({ status: 'error', message: 'Unauthorized' });
+  }
+
+  try {
+    const body = (req.body && typeof req.body === 'object') ? req.body : {};
+    const dryRun = body.dryRun === true || req.query.dryRun === '1';
+    const explicitUrls = Array.isArray(body.urls) ? body.urls.filter((u: unknown) => typeof u === 'string') : [];
+    const summary = explicitUrls.length > 0
+      ? await submitUrlsToIndexNow(explicitUrls, { dryRun })
+      : await submitSitemapToIndexNow({ batchSize: 2000, dryRun });
+    return res.json({ status: 'ok', ...summary });
+  } catch (err: any) {
+    return res.status(500).json({ status: 'error', message: err?.message || 'IndexNow submission failed' });
+  }
+});
 
 // ==========================================
 // CineBot AI Concierge (Gemini 3.8 Flash)
@@ -3094,16 +3145,36 @@ app.get(['/llms.txt', '/llms-full.txt'], (req, res) => {
 });
 
 app.get('/sitemap.xml', (req, res) => {
-  const sitemapPath = path.resolve(process.cwd(), 'public/sitemap.xml');
-  if (fs.existsSync(sitemapPath)) {
-    res.set({
-      'Content-Type': 'application/xml; charset=utf-8',
-      'Cache-Control': 'public, max-age=43200, must-revalidate',
-    });
-    return res.sendFile(sitemapPath);
+  const candidates = [
+    path.resolve(process.cwd(), 'public/sitemap.xml'),
+    path.join(detectedDistPath, 'sitemap.xml')
+  ];
+  for (const sitemapPath of candidates) {
+    if (fs.existsSync(sitemapPath)) {
+      res.set({
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600, s-maxage=43200, stale-while-revalidate=86400',
+      });
+      return res.sendFile(sitemapPath);
+    }
   }
   res.status(404).end();
 });
+
+// Serve IndexNow verification key files directly
+for (const key of getIndexNowKeyFiles()) {
+  app.get(`/${key}.txt`, (req, res) => {
+    const keyPath = path.resolve(process.cwd(), `public/${key}.txt`);
+    res.set({
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'public, max-age=86400',
+    });
+    if (fs.existsSync(keyPath)) {
+      return res.sendFile(keyPath);
+    }
+    return res.status(200).send(key);
+  });
+}
 
 app.get('/og-image.jpg', (req, res) => {
   const ogPath = path.resolve(process.cwd(), 'public/og-image.jpg');
@@ -3122,112 +3193,377 @@ app.get('/ads.txt', (req, res) => {
   res.redirect(301, 'https://srv.adstxtmanager.com/85131/moviesandseries.xyz');
 });
 
-app.get(['/privacy-policy', '/privacy'], (req, res) => {
-  const indexPath = fs.existsSync(detectedIndexHtmlPath)
-    ? detectedIndexHtmlPath
-    : path.resolve(process.cwd(), 'index.html');
-  if (fs.existsSync(indexPath)) {
-    let html = fs.readFileSync(indexPath, 'utf-8');
-    html = html
-      .replace(/<title>.*?<\/title>/, '<title>Privacy Policy — CineVault Movies</title>')
-      .replace(
-        /<meta\s+name="description"\s+content=".*?"\s*\/?>/i,
-        '<meta name="description" content="Privacy Policy for CineVault Movies. Learn how we handle your data, our cookie usage, and Ezoic advertising compliance." />'
-      );
-    return res.status(200).set({ 'Content-Type': 'text/html; charset=utf-8' }).send(html);
-  }
-  res.redirect('/');
-});
-
 app.get('/favicon.ico', (req, res) => {
   const favPath = path.resolve(detectedDistPath, 'favicon.svg');
   if (fs.existsSync(favPath)) return res.redirect('/favicon.svg');
   res.status(404).end();
 });
 
-// Dynamic SEO Meta Tag Injection
-async function injectDynamicMetaTags(htmlTemplate: string, reqUrl: string): Promise<string> {
-  try {
-    const pathname = new URL(reqUrl, 'http://localhost').pathname;
+function getMergedSeriesHubList(): any[] {
+  const byKey = new Map<string, any>();
+  for (const s of CURATED_SERIES) {
+    byKey.set(s.imdb_code.toLowerCase(), s);
+  }
+  if (latestEligibleReleasesCache?.releases?.length) {
+    for (const rel of latestEligibleReleasesCache.releases) {
+      const title = rel.clean_title || extractShowTitleFromRelease(rel.title || '');
+      const imdb = rel.imdb_id && rel.imdb_id !== '0' ? `tt${String(rel.imdb_id).replace(/^tt/i, '')}` : '';
+      const key = (imdb || title).toLowerCase();
+      if (!title || byKey.has(key)) continue;
+      byKey.set(key, {
+        name: title,
+        imdb_code: imdb || undefined,
+        imdb_id: imdb ? imdb.replace(/^tt/i, '') : undefined,
+        image: rel.image || rel.poster_url,
+        genres: rel.genres || [],
+        year: ''
+      });
+    }
+  }
+  return Array.from(byKey.values());
+}
 
-    if (pathname === '/privacy-policy' || pathname === '/privacy') {
-      return htmlTemplate
-        .replace(/<title>.*?<\/title>/, '<title>Privacy Policy — CineVault Movies</title>')
-        .replace(
-          /<meta\s+name="description"\s+content=".*?"\s*\/?>/i,
-          '<meta name="description" content="Privacy Policy for CineVault Movies. Learn how we handle your data, our cookie usage, and Ezoic advertising compliance." />'
-        );
+async function resolveSeriesForSsr(slug: string, imdbCode?: string, cleanTitle?: string): Promise<{
+  show: any | null;
+  apiReachable: boolean;
+}> {
+  const cacheKey = `ssr_series:${slug.toLowerCase()}`;
+  const cached = cache.get(cacheKey);
+  if (cached && Date.now() - cached.timestamp < 3600000) {
+    return { show: cached.data, apiReachable: true };
+  }
+
+  const curatedMatch = CURATED_SERIES.find((s) =>
+    (imdbCode && s.imdb_code.toLowerCase() === imdbCode.toLowerCase()) ||
+    slugify(s.name) === slugify(cleanTitle || slug)
+  ) || null;
+
+  const targetImdb = imdbCode || curatedMatch?.imdb_code || '';
+  const targetTitle = cleanTitle || curatedMatch?.name || '';
+  let apiReachable = false;
+  let tvmazeShow: any = null;
+
+  try {
+    if (targetImdb) {
+      const code = targetImdb.startsWith('tt') ? targetImdb : `tt${targetImdb}`;
+      const lookupRes = await fetch(`https://api.tvmaze.com/lookup/shows?imdb=${code}`, {
+        headers: { 'Accept': 'application/json' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(2500)
+      });
+      if (lookupRes.ok) {
+        apiReachable = true;
+        tvmazeShow = await lookupRes.json();
+      } else if (lookupRes.status === 404) {
+        apiReachable = true;
+      }
     }
 
-    const movieMatch = pathname.match(/^\/movies\/([a-zA-Z0-9_-]+)$/);
+    if (!tvmazeShow && targetTitle) {
+      const searchRes = await fetch(`https://api.tvmaze.com/search/shows?q=${encodeURIComponent(targetTitle)}`, {
+        headers: { 'Accept': 'application/json' },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (searchRes.ok) {
+        apiReachable = true;
+        const items: any[] = await searchRes.json();
+        const normalizedTarget = slugify(targetTitle);
+        const exact = items.find((item) => slugify(item?.show?.name || '') === normalizedTarget);
+        const picked = exact || (!targetImdb && items[0]?.show?.name && slugify(items[0].show.name).includes(normalizedTarget) ? items[0] : null);
+        if (picked?.show) {
+          tvmazeShow = picked.show;
+        }
+      }
+    }
+  } catch {
+    // TVmaze timeout or transient network error
+  }
 
-    if (!movieMatch) return htmlTemplate;
+  if (tvmazeShow && tvmazeShow.id) {
+    const showId = tvmazeShow.id;
+    let castList: any[] = [];
+    let episodesList: any[] = [];
+    try {
+      const [castRes, episodesRes] = await Promise.allSettled([
+        fetch(`https://api.tvmaze.com/shows/${showId}/cast`, {
+          headers: { 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(2000)
+        }),
+        fetch(`https://api.tvmaze.com/shows/${showId}/episodes`, {
+          headers: { 'Accept': 'application/json' },
+          signal: AbortSignal.timeout(2000)
+        })
+      ]);
+      if (castRes.status === 'fulfilled' && castRes.value.ok) {
+        const rawCast = await castRes.value.json();
+        if (Array.isArray(rawCast)) castList = rawCast.slice(0, 14);
+      }
+      if (episodesRes.status === 'fulfilled' && episodesRes.value.ok) {
+        const rawEpisodes = await episodesRes.value.json();
+        if (Array.isArray(rawEpisodes)) {
+          episodesList = rawEpisodes.map((e: any) => ({
+            id: e.id,
+            name: e.name,
+            season: e.season,
+            number: e.number,
+            airdate: e.airdate
+          }));
+        }
+      }
+    } catch {
+      // keep base show metadata
+    }
 
-    const slug = movieMatch[1].toLowerCase();
-    const yearMatch = slug.match(/^(.*?)-(\d{4})$/);
-    const targetYear = yearMatch ? parseInt(yearMatch[2], 10) : null;
-    const queryTerm = yearMatch
-      ? yearMatch[1].replace(/-/g, ' ')
-      : slug.replace(/-/g, ' ');
+    const show = {
+      id: tvmazeShow.id,
+      name: tvmazeShow.name,
+      imdb_code: tvmazeShow.externals?.imdb || targetImdb || '',
+      imdb_id: (tvmazeShow.externals?.imdb || targetImdb || '').replace(/^tt/i, ''),
+      year: tvmazeShow.premiered ? tvmazeShow.premiered.slice(0, 4) : curatedMatch?.year,
+      rating: tvmazeShow.rating?.average || curatedMatch?.rating,
+      image: tvmazeShow.image?.original || tvmazeShow.image?.medium || curatedMatch?.image,
+      backdropImage: tvmazeShow.image?.original || curatedMatch?.backdropImage || curatedMatch?.image,
+      summary: tvmazeShow.summary ? tvmazeShow.summary.replace(/<[^>]*>?/gm, '').trim() : curatedMatch?.summary,
+      genres: tvmazeShow.genres || curatedMatch?.genres || [],
+      network: tvmazeShow.network?.name || tvmazeShow.webChannel?.name || curatedMatch?.network,
+      status: tvmazeShow.status || curatedMatch?.status,
+      premiered: tvmazeShow.premiered || curatedMatch?.premiered,
+      ended: tvmazeShow.ended,
+      language: tvmazeShow.language || curatedMatch?.language,
+      cast: castList,
+      episodes: episodesList
+    };
 
-    // SEO enhancement: query up to 20 candidates to accurately match the film
-    const seoTimeoutMs = 2800;
-    const seoPromise = fetchFromApi('list_movies.json', {
-      query_term: queryTerm,
-      limit: '20'
-    });
+    cache.set(cacheKey, { timestamp: Date.now(), data: show });
+    return { show, apiReachable: true };
+  }
 
-    const timeoutPromise = new Promise<null>((resolve) => {
-      setTimeout(() => resolve(null), seoTimeoutMs);
-    });
+  if (curatedMatch) {
+    return { show: curatedMatch, apiReachable: true };
+  }
 
-    const listData = await Promise.race([seoPromise, timeoutPromise]);
+  return { show: null, apiReachable };
+}
 
-    if (listData?.data?.movies?.length > 0) {
-      const movies = listData.data.movies;
+interface SeoRenderResult {
+  html: string;
+  status: number;
+  cacheControl: string;
+  xRobotsTag?: string;
+}
 
-      // 1. Exact slug match
-      let movie = movies.find((m: any) => 
-        (m.slug && m.slug.toLowerCase() === slug) || 
-        getMovieSlug(m).toLowerCase() === slug
-      );
+async function renderSeoPage(htmlTemplate: string, reqUrl: string): Promise<SeoRenderResult> {
+  const parsedUrl = new URL(reqUrl, 'http://localhost');
+  const pathname = parsedUrl.pathname;
 
-      // 2. Year and title match
-      if (!movie && targetYear) {
-        movie = movies.find((m: any) => m.year === targetYear && slugify(m.title) === slugify(yearMatch[1]));
-        if (!movie) {
-          movie = movies.find((m: any) => m.year === targetYear);
+  try {
+    // 1. Homepage (/ or /index.html)
+    if (pathname === '/' || pathname === '/index.html') {
+      const cachedPopular = cache.get('list_movies.json?limit=24&sort_by=download_count') ||
+        cache.get('list_movies.json?sort_by=date_added&limit=20&page=1');
+      let featuredMovies: any[] = cachedPopular?.data?.data?.movies || [];
+
+      if (featuredMovies.length === 0) {
+        try {
+          const raceRes = await Promise.race([
+            fetchFromApi('list_movies.json', { sort_by: 'download_count', limit: '24' }),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500))
+          ]);
+          if (raceRes?.data?.movies?.length > 0) {
+            featuredMovies = raceRes.data.movies;
+          }
+        } catch {
+          // fall back cleanly
         }
       }
 
-      // 3. Exact title match
-      if (!movie) {
-        movie = movies.find((m: any) => slugify(m.title) === slugify(queryTerm));
+      if (featuredMovies.length === 0) {
+        featuredMovies = FALLBACK_FEATURED_MOVIES;
+      }
+
+      const featuredSeries = getMergedSeriesHubList().slice(0, 12);
+      return {
+        html: buildHomepageHtml(htmlTemplate, featuredMovies, featuredSeries, featuredMovies.length),
+        status: 200,
+        cacheControl: 'public, max-age=0, s-maxage=1800, stale-while-revalidate=86400'
+      };
+    }
+
+    // 2. Privacy Policy (/privacy-policy & /privacy -> canonical /privacy-policy)
+    if (pathname === '/privacy-policy' || pathname === '/privacy') {
+      return {
+        html: buildPrivacyHtml(htmlTemplate),
+        status: 200,
+        cacheControl: 'public, max-age=0, s-maxage=86400, stale-while-revalidate=604800'
+      };
+    }
+
+    // 3. Personal Watchlist (noindex)
+    if (pathname === '/watchlist') {
+      return {
+        html: buildWatchlistHtml(htmlTemplate),
+        status: 200,
+        cacheControl: 'private, no-store',
+        xRobotsTag: 'noindex, follow'
+      };
+    }
+
+    // 4. TV Series Hub (/series or /tv)
+    if (pathname === '/series' || pathname === '/tv') {
+      const genre = parsedUrl.searchParams.get('genre') || undefined;
+      const shows = getMergedSeriesHubList();
+      return {
+        html: buildSeriesHubHtml(htmlTemplate, shows, { genre }),
+        status: 200,
+        cacheControl: 'public, max-age=0, s-maxage=1800, stale-while-revalidate=86400'
+      };
+    }
+
+    // 5. TV Series Detail (/series/:slug or /tv/:slug)
+    const seriesMatch = pathname.match(/^\/(?:series|tv)\/([^/]+)\/?$/i);
+    if (seriesMatch && seriesMatch[1] && seriesMatch[1].toLowerCase() !== 'search') {
+      const rawSlug = decodeURIComponent(seriesMatch[1]);
+      const imdbMatch = rawSlug.match(/^(tt\d+)/i);
+      const imdbCode = imdbMatch ? imdbMatch[1].toLowerCase() : undefined;
+      const cleanTitle = rawSlug.replace(/^(tt\d+-?)/i, '').replace(/-/g, ' ').trim();
+
+      const { show, apiReachable } = await resolveSeriesForSsr(rawSlug, imdbCode, cleanTitle);
+      if (show) {
+        const canonicalSlug = getSeriesSlug(show.name, show.imdb_code || show.imdb_id);
+        const related = CURATED_SERIES.filter(
+          (s) => s.imdb_code.toLowerCase() !== (show.imdb_code || '').toLowerCase()
+        ).slice(0, 6);
+        return {
+          html: buildSeriesHtml(htmlTemplate, show, related, canonicalSlug),
+          status: 200,
+          cacheControl: 'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400'
+        };
+      }
+
+      if (apiReachable) {
+        return {
+          html: buildNotFoundHtml(htmlTemplate, pathname),
+          status: 404,
+          cacheControl: 'public, max-age=0, s-maxage=300',
+          xRobotsTag: 'noindex, follow'
+        };
+      }
+
+      return {
+        html: buildTimeoutFallbackHtml(htmlTemplate, pathname, `${cleanTitle || 'TV Series'} — CineVault By Sasuu`),
+        status: 200,
+        cacheControl: 'public, max-age=0, must-revalidate'
+      };
+    }
+
+    // 6. Movie Detail (/movies/:slug)
+    const movieMatch = pathname.match(/^\/movies\/([a-zA-Z0-9_-]+)\/?$/);
+    if (movieMatch) {
+      const slug = movieMatch[1].toLowerCase();
+      const ssrMovieCacheKey = `ssr_movie:${slug}`;
+      const cachedMovie = cache.get(ssrMovieCacheKey);
+      if (cachedMovie && Date.now() - cachedMovie.timestamp < 3600000) {
+        return {
+          html: buildMovieHtml(htmlTemplate, cachedMovie.data.movie, cachedMovie.data.related, slug),
+          status: 200,
+          cacheControl: 'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400'
+        };
+      }
+
+      const fallbackMovie = FALLBACK_FEATURED_MOVIES.find(
+        (m) => (m.slug && m.slug.toLowerCase() === slug) || getMovieSlug(m).toLowerCase() === slug
+      );
+
+      const yearMatch = slug.match(/^(.*?)-(\d{4})$/);
+      const targetYear = yearMatch ? parseInt(yearMatch[2], 10) : null;
+      const queryTerm = yearMatch
+        ? yearMatch[1].replace(/-/g, ' ')
+        : slug.replace(/-/g, ' ');
+
+      let listData: any = null;
+      let apiReachable = false;
+      try {
+        const seoTimeoutMs = 2800;
+        const seoPromise = fetchFromApi('list_movies.json', {
+          query_term: queryTerm,
+          limit: '20'
+        });
+        const timeoutPromise = new Promise<null>((resolve) => {
+          setTimeout(() => resolve(null), seoTimeoutMs);
+        });
+        listData = await Promise.race([seoPromise, timeoutPromise]);
+        if (listData && listData.status === 'ok') {
+          apiReachable = true;
+        }
+      } catch {
+        // upstream API unavailable
+      }
+
+      const movies: any[] = Array.isArray(listData?.data?.movies) ? listData.data.movies : [];
+      let movie: any = null;
+      if (movies.length > 0) {
+        movie = movies.find((m) =>
+          (m.slug && m.slug.toLowerCase() === slug) ||
+          getMovieSlug(m).toLowerCase() === slug
+        );
+        if (!movie && targetYear && yearMatch) {
+          movie = movies.find((m) => m.year === targetYear && slugify(m.title) === slugify(yearMatch[1]));
+          if (!movie) {
+            movie = movies.find((m) => m.year === targetYear);
+          }
+        }
+        if (!movie) {
+          movie = movies.find((m) => slugify(m.title) === slugify(queryTerm));
+        }
+      }
+
+      if (!movie && fallbackMovie) {
+        movie = fallbackMovie;
       }
 
       if (movie) {
-        const related = movies.filter((m: any) => m.id !== movie.id).slice(0, 4);
-
-        try {
-          return buildMovieHtml(htmlTemplate, movie, related, slug);
-        } catch (error) {
-          console.warn('Movie SEO HTML generation failed:', error);
-        }
+        const related = (movies.length > 0 ? movies : FALLBACK_FEATURED_MOVIES)
+          .filter((m) => m.id !== movie.id)
+          .slice(0, 6);
+        cache.set(ssrMovieCacheKey, { timestamp: Date.now(), data: { movie, related } });
+        return {
+          html: buildMovieHtml(htmlTemplate, movie, related, slug),
+          status: 200,
+          cacheControl: 'public, max-age=0, s-maxage=3600, stale-while-revalidate=86400'
+        };
       }
+
+      if (apiReachable) {
+        return {
+          html: buildNotFoundHtml(htmlTemplate, pathname),
+          status: 404,
+          cacheControl: 'public, max-age=0, s-maxage=300',
+          xRobotsTag: 'noindex, follow'
+        };
+      }
+
+      return {
+        html: buildTimeoutFallbackHtml(htmlTemplate, pathname, `${queryTerm || 'Movie'} — CineVault By Sasuu`),
+        status: 200,
+        cacheControl: 'public, max-age=0, must-revalidate'
+      };
     }
 
-    // Guarantee self-canonical for movie route even if upstream catalog API timed out
-    const movieCanonical = `${SITE_BASE_URL}/movies/${slug}`;
-    return htmlTemplate.replace(
-      /<link\s+rel=["']canonical["'].*?>/gi,
-      `<link rel="canonical" href="${movieCanonical}" />`
-    );
+    // 7. Unknown route -> genuine HTTP 404 (prevents soft 404 warnings)
+    return {
+      html: buildNotFoundHtml(htmlTemplate, pathname),
+      status: 404,
+      cacheControl: 'public, max-age=0, s-maxage=300',
+      xRobotsTag: 'noindex, follow'
+    };
   } catch (error) {
-    console.warn('Dynamic SEO lookup skipped:', error);
+    console.warn('Dynamic SEO render fallback:', error);
+    return {
+      html: htmlTemplate,
+      status: 200,
+      cacheControl: 'public, max-age=0, must-revalidate'
+    };
   }
-
-  // Always return the normal React application when SEO/API enhancement fails.
-  return htmlTemplate;
 }
 
 // Development vs Production Setup
@@ -3240,15 +3576,19 @@ async function start() {
         middlewareMode: true,
         ...(disableHmr ? { hmr: false, watch: null } : {}),
       },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
     app.use('*', async (req, res) => {
       try {
         let template = fs.readFileSync(path.resolve(process.cwd(), 'index.html'), 'utf-8');
         template = await vite.transformIndexHtml(req.originalUrl, template);
-        const html = await injectDynamicMetaTags(template, req.originalUrl);
-        res.status(200).set({ 'Content-Type': 'text/html' }).send(html);
+        const rendered = await renderSeoPage(template, req.originalUrl);
+        if (rendered.xRobotsTag) res.setHeader('X-Robots-Tag', rendered.xRobotsTag);
+        res.status(rendered.status).set({
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': rendered.cacheControl
+        }).send(rendered.html);
       } catch (e: any) { res.status(500).end(e.stack); }
     });
   } else {
@@ -3260,12 +3600,16 @@ async function start() {
         }
 
         const template = fs.readFileSync(detectedIndexHtmlPath, 'utf-8');
-        const html = await injectDynamicMetaTags(template, req.originalUrl);
+        const rendered = await renderSeoPage(template, req.originalUrl);
+        if (rendered.xRobotsTag) res.setHeader('X-Robots-Tag', rendered.xRobotsTag);
 
         return res
-          .status(200)
-          .set({ 'Content-Type': 'text/html; charset=utf-8' })
-          .send(html);
+          .status(rendered.status)
+          .set({
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': rendered.cacheControl
+          })
+          .send(rendered.html);
       } catch (error) {
         console.error('Production page render failed:', error);
 
@@ -3275,7 +3619,10 @@ async function start() {
           if (fs.existsSync(detectedIndexHtmlPath)) {
             return res
               .status(200)
-              .set({ 'Content-Type': 'text/html; charset=utf-8' })
+              .set({
+                'Content-Type': 'text/html; charset=utf-8',
+                'Cache-Control': 'public, max-age=0, must-revalidate'
+              })
               .send(fs.readFileSync(detectedIndexHtmlPath, 'utf-8'));
           }
         } catch (fallbackError) {

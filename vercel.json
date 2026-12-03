@@ -22,7 +22,7 @@
       "headers": [
         {
           "key": "Cache-Control",
-          "value": "public, max-age=0, must-revalidate"
+          "value": "public, max-age=0, s-maxage=1800, stale-while-revalidate=86400"
         }
       ]
     },
@@ -93,11 +93,20 @@
       ]
     },
     {
-      "source": "/(ads.txt|google.*.html|BingSiteAuth.xml|og-image.jpg|e35378d088b04d1694d7df64ce04a4dc.txt)",
+      "source": "/(ads.txt|google.*.html|BingSiteAuth.xml|og-image.jpg|e35378d088b04d1694d7df64ce04a4dc.txt|270e74e5dd8240a79bcaaaae8ca88614.txt)",
       "headers": [
         {
           "key": "Cache-Control",
           "value": "public, max-age=86400"
+        }
+      ]
+    },
+    {
+      "source": "/api/(movies|tv|eztv|cinebot|visitors|health|download|v2|indexnow)(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
         }
       ]
     }
@@ -188,6 +197,10 @@
     },
     {
       "source": "/movies/:slug",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/series/:slug",
       "destination": "/api/index"
     },
     {

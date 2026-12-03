@@ -347,6 +347,8 @@ export default function App() {
         updateDocumentSeo({
           title: 'My Saved Watchlist — CineVault By Sasuu',
           description: 'View your saved bookmarked films and download torrents on CineVault.',
+          canonicalUrl: `${window.location.origin}/watchlist`,
+          robots: 'noindex, follow',
           breadcrumbs: [
             { name: 'Home', item: '/' },
             { name: 'Watchlist', item: '/watchlist' }
@@ -359,8 +361,9 @@ export default function App() {
         setRoute(parsed.route);
         setCurrentNav('series');
         updateDocumentSeo({
-          title: parsed.route.seriesQuery ? `"${parsed.route.seriesQuery}" — TV Series & Episodes (EZTV) — CineVault` : 'TV Series & Episode Torrents (EZTV) — CineVault',
-          description: 'Explore and download television series, full seasons, and episodes powered by the EZTV API.',
+          title: parsed.route.seriesQuery ? `"${parsed.route.seriesQuery}" — TV Series & Episodes | CineVault By Sasuu` : 'TV Series & Complete Season Packs — CineVault By Sasuu',
+          description: 'Browse and download top TV series, complete season packs, and latest HD episodes with episode guides, cast info, and verified magnet links.',
+          canonicalUrl: `${window.location.origin}/series`,
           breadcrumbs: [
             { name: 'Home', item: '/' },
             { name: 'TV Series', item: '/series' }
@@ -388,6 +391,7 @@ export default function App() {
       }
 
       updateDocumentSeo({
+        canonicalUrl: `${window.location.origin}/`,
         breadcrumbs: [{ name: 'Home', item: '/' }]
       });
     };
@@ -457,6 +461,7 @@ export default function App() {
     }
 
     updateDocumentSeo({
+      canonicalUrl: `${window.location.origin}/`,
       breadcrumbs: [{ name: 'Home', item: '/' }]
     });
     if (window.scrollY > 0) {
@@ -476,6 +481,8 @@ export default function App() {
     updateDocumentSeo({
       title: 'My Saved Watchlist — CineVault By Sasuu',
       description: 'View your saved bookmarked films and download torrents on CineVault.',
+      canonicalUrl: `${window.location.origin}/watchlist`,
+      robots: 'noindex, follow',
       breadcrumbs: [
         { name: 'Home', item: '/' },
         { name: 'Watchlist', item: '/watchlist' }
@@ -504,8 +511,9 @@ export default function App() {
     }
 
     updateDocumentSeo({
-      title: safeQuery ? `"${safeQuery}" — TV Series & Episodes (EZTV) — CineVault` : 'TV Series & Episode Torrents (EZTV) — CineVault',
-      description: 'Explore and download television series, full seasons, and episodes powered by the EZTV API.',
+      title: safeQuery ? `"${safeQuery}" — TV Series & Episodes | CineVault By Sasuu` : 'TV Series & Complete Season Packs — CineVault By Sasuu',
+      description: 'Browse and download top TV series, complete season packs, and latest HD episodes with episode guides, cast info, and verified magnet links.',
+      canonicalUrl: `${window.location.origin}/series`,
       breadcrumbs: [
         { name: 'Home', item: '/' },
         { name: 'TV Series', item: '/series' }

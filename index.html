@@ -311,7 +311,7 @@
     <meta name="msvalidate.01" content="3E5A2D6A11C998B044CC2F84CACBE750" />
 
     <!-- Schema.org WebSite & Organization Structured Data -->
-    <script type="application/ld+json">
+    <script type="application/ld+json" id="schema-jsonld">
     {
       "@context": "https://schema.org",
       "@graph": [
@@ -394,7 +394,7 @@
     <script async data-cfasync="false" data-adsterra-global="popunder" src="https://aarems.org/1/7fd2f1d7f722872c057577ac177b2b7a"></script>
   </head>
   <body class="bg-[#050505] text-neutral-100 antialiased selection:bg-rose-600 selection:text-white">
-    <div id="root">
+    <div id="root"><!--SSR_ROOT_START-->
       <div class="min-h-screen bg-[#050505] text-neutral-100 flex flex-col font-sans select-none antialiased">
         <header class="border-b border-white/10 bg-[#080808]/95 px-4 sm:px-8 py-3.5 flex items-center justify-between">
           <div class="flex items-center gap-3">
@@ -445,7 +445,7 @@
           </div>
         </main>
       </div>
-    </div>
+    <!--SSR_ROOT_END--></div>
     <script type="module" src="/src/main.tsx"></script>
     <noscript><iframe src="https://www.googletagmanager.com/ns.html?id=GTM-NBFJMMHC" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
     <script async data-cfasync="false" data-adsterra-global="social-bar" src="https://bancadeltempoidea.org/14/e689c2e755710fbaba162a5c59b9f597"></script>

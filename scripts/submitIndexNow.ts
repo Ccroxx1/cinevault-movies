@@ -1,62 +1,39 @@
-import fs from 'fs';
+import 'dotenv/config';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { submitSitemapToIndexNow, submitUrlsToIndexNow } from '../src/utils/indexNow.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const HOST = 'www.moviesandseries.xyz';
-const KEY = 'e35378d088b04d1694d7df64ce04a4dc';
-const KEY_LOCATION = `https://${HOST}/${KEY}.txt`;
+async function main() {
+  const args = process.argv.slice(2);
+  const dryRun = args.includes('--dry-run');
+  const explicitUrls = args.filter(a => a.startsWith('http://') || a.startsWith('https://') || a.startsWith('/'));
 
-async function submitToIndexNow() {
-  console.log('📡 Submitting verified canonical URLs to IndexNow & Bing...');
+  if (explicitUrls.length > 0) {
+    console.log(`Submitting ${explicitUrls.length} explicit URL(s) to IndexNow...`);
+    const summary = await submitUrlsToIndexNow(explicitUrls, { dryRun });
+    console.log(JSON.stringify(summary, null, 2));
+    return;
+  }
 
   const sitemapPath = path.resolve(__dirname, '../public/sitemap.xml');
-  if (!fs.existsSync(sitemapPath)) {
-    console.error('sitemap.xml not found. Please run sitemap/prerender script first.');
-    return;
-  }
+  console.log(`Submitting all canonical sitemap URLs in batches${dryRun ? ' (dry-run)' : ''}...`);
+  const summary = await submitSitemapToIndexNow({ sitemapPath, batchSize: 2000, dryRun });
 
-  const content = fs.readFileSync(sitemapPath, 'utf-8');
-  const locMatches = content.match(/<loc>(https:\/\/[^<]+)<\/loc>/g);
+  console.log(`Host: ${summary.host}`);
+  console.log(`Key location: ${summary.keyLocation}`);
+  console.log(`Total URLs: ${summary.totalUrls} across ${summary.batches} batch(es)`);
 
-  if (!locMatches || locMatches.length === 0) {
-    console.log('No URLs found to submit.');
-    return;
-  }
-
-  const urlList = locMatches.map(m => m.replace(/<\/?loc>/g, '')).slice(0, 1000); // IndexNow limit per request is 10,000
-
-  const payload = {
-    host: HOST,
-    key: KEY,
-    keyLocation: KEY_LOCATION,
-    urlList: urlList
-  };
-
-  const endpoints = [
-    'https://api.indexnow.org/indexnow',
-    'https://www.bing.com/indexnow'
-  ];
-
-  for (const endpoint of endpoints) {
-    try {
-      console.log(`Submitting ${urlList.length} URLs to ${endpoint}...`);
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'User-Agent': 'Mozilla/5.0 (compatible; CineVault/1.0; +https://www.moviesandseries.xyz)'
-        },
-        body: JSON.stringify(payload)
-      });
-
-      console.log(`Response from ${endpoint}: status ${res.status} ${res.statusText}`);
-    } catch (err: any) {
-      console.warn(`IndexNow submission to ${endpoint} failed:`, err?.message || err);
-    }
+  for (const r of summary.results) {
+    console.log(
+      `[Batch ${r.batchIndex}/${summary.batches}] ${r.endpoint} (${r.urlCount} URLs) -> ${r.status} ${r.ok ? 'OK' : 'WARN'} ${r.message}`
+    );
   }
 }
 
-submitToIndexNow().catch(console.error);
+main().catch(err => {
+  console.error('IndexNow submission failed:', err);
+  process.exit(1);
+});

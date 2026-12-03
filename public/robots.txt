@@ -2,6 +2,8 @@ User-agent: *
 Allow: /
 Disallow: /api/download/
 Disallow: /api/admin/
+Disallow: /api/indexnow
+Disallow: /watchlist
 
 # Search Engine Crawlers
 User-agent: Googlebot

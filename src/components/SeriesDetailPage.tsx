@@ -899,6 +899,7 @@ export const SeriesDetailPage: React.FC<SeriesDetailPageProps> = ({
       canonicalUrl: window.location.origin + canonicalPath,
       ogImage: show.backdropImage || show.image,
       ogType: 'video.tv_show',
+      series: show,
       breadcrumbs: [
         { name: 'Home', item: '/' },
         { name: 'TV Series', item: '/series' },
