@@ -172,6 +172,10 @@
       "destination": "/api/index"
     },
     {
+      "source": "/api/indexnow",
+      "destination": "/api/index"
+    },
+    {
       "source": "/api/visitors/:path*",
       "destination": "/api/index"
     },

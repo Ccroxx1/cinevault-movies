@@ -276,9 +276,15 @@ app.all('/api/indexnow', async (req, res) => {
     const body = (req.body && typeof req.body === 'object') ? req.body : {};
     const dryRun = body.dryRun === true || req.query.dryRun === '1';
     const explicitUrls = Array.isArray(body.urls) ? body.urls.filter((u: unknown) => typeof u === 'string') : [];
+    const sitemapCandidates = [
+      path.resolve(process.cwd(), 'public/sitemap.xml'),
+      path.resolve(process.cwd(), 'dist/sitemap.xml'),
+      path.join(detectedDistPath, 'sitemap.xml')
+    ];
+    const resolvedSitemapPath = sitemapCandidates.find((p) => fs.existsSync(p));
     const summary = explicitUrls.length > 0
       ? await submitUrlsToIndexNow(explicitUrls, { dryRun })
-      : await submitSitemapToIndexNow({ batchSize: 2000, dryRun });
+      : await submitSitemapToIndexNow({ sitemapPath: resolvedSitemapPath, batchSize: 2000, dryRun });
     return res.json({ status: 'ok', ...summary });
   } catch (err: any) {
     return res.status(500).json({ status: 'error', message: err?.message || 'IndexNow submission failed' });
